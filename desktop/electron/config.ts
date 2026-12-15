@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 
-const DEFAULT_API_URL = 'http://127.0.0.1:8080/api/v1';
+const LOCAL_API_URL = 'http://127.0.0.1:8080/api/v1';
+// An installed app has no .env and no local control plane: it talks to the deployed one.
+const DEPLOYED_API_URL = 'https://2-25-248-184.sslip.io/api/v1';
 
 // Files that may point this installation at a deployed control plane. Checked in
 // order, so a packaged build can be redirected without touching the bundle and a
@@ -44,8 +46,8 @@ function readValue(file: string, key: string): string | undefined {
   return undefined;
 }
 
-// AEGIS_API_URL from the environment wins, then the config file, then the local
-// development default. Must run after app is ready (it reads app paths).
+// AEGIS_API_URL from the environment wins, then the config file, then the deployed
+// control plane for an installed app, or the local one for a checkout. Must run after app is ready (it reads app paths).
 export function resolveApiUrl(): string {
   const fromEnv = process.env.AEGIS_API_URL?.trim();
   if (fromEnv) return fromEnv;
@@ -53,5 +55,5 @@ export function resolveApiUrl(): string {
     const value = readValue(file, 'AEGIS_API_URL');
     if (value) return value;
   }
-  return DEFAULT_API_URL;
+  return app.isPackaged ? DEPLOYED_API_URL : LOCAL_API_URL;
 }

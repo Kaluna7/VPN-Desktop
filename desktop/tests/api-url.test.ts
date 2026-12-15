@@ -61,4 +61,12 @@ describe('resolveApiUrl', () => {
     appMock.getPath = () => install;
     expect(resolveApiUrl()).toBe('https://shipped.example/api/v1');
   });
+
+  it('an installed app without a config file never falls back to this computer', () => {
+    appMock.isPackaged = true;
+    appMock.getPath = () => dir;
+    const url = new URL(resolveApiUrl());
+    expect(url.protocol).toBe('https:');
+    expect(url.hostname).not.toMatch(/^(127\.|localhost$)/);
+  });
 });

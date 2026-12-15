@@ -279,8 +279,9 @@ helper drives `wireguard.exe` and `wg.exe` from `%ProgramFiles%\WireGuard` and
 reports a clear error if they are absent.
 
 The API URL is resolved at startup in this order: `AEGIS_API_URL` from the
-environment, then a config file, then the local development default
-`http://127.0.0.1:8080/api/v1`. The config file is `desktop/.env` in a checkout
+environment, then a config file, then a default: the deployed control plane for
+an installed app (`DEPLOYED_API_URL` in `desktop/electron/config.ts`), or
+`http://127.0.0.1:8080/api/v1` for a checkout. The config file is `desktop/.env` in a checkout
 (not committed, `.env` is gitignored) and `aegis.env` next to the executable, or
 in Electron's `userData` folder, for a packaged build. Either way the client then
 starts against the deployed control plane with no environment variable:
