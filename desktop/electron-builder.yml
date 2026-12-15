@@ -49,15 +49,11 @@ nsis:
 # are installed in one step: the user never installs WireGuard separately.
 mac:
   category: public.app-category.utilities
+  # No arch here: dist:mac builds x64 and arm64 one after the other. In one run
+  # both pkg builds share a temporary file and break each other.
   target:
-    - target: dmg
-      arch:
-        - x64
-        - arm64
-    - target: pkg
-      arch:
-        - x64
-        - arm64
+    - dmg
+    - pkg
   artifactName: AegisVPN-${version}-${arch}.${ext}
   hardenedRuntime: true
   entitlements: build/entitlements.mac.plist

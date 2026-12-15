@@ -21,7 +21,11 @@ for pkg in *.pkg; do
     lipo "$file" -verify_arch x86_64 arm64
   done
   codesign --verify --deep --strict "$app"
-  echo "$pkg: ok ($(lipo -archs "$app/Contents/MacOS/Aegis VPN"))"
+  case "$pkg" in *-arm64.pkg) want=arm64 ;; *) want=x86_64 ;; esac
+  got="$(lipo -archs "$app/Contents/MacOS/Aegis VPN")"
+  [ "$got" = "$want" ] || { echo "$pkg: contains $got, expected $want" >&2; exit 1; }
+  echo "$pkg: ok ($got)"
   count=$((count + 1))
 done
+[ "$count" -eq 2 ] || { echo "expected 2 pkg files, found $count" >&2; exit 1; }
 for dmg in *.dmg; do hdiutil verify -quiet "$dmg"; echo "$dmg: ok"; done
