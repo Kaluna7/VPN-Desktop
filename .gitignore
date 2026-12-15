@@ -4,9 +4,11 @@ desktop/dist/
 desktop/dist-electron/
 desktop/release/
 desktop/resources/helper/*.exe
+desktop/resources/helper/*~
 desktop/resources/helper/aegis-helper
 desktop/resources/helper/wireguard-go
 desktop/resources/wireguard/*.msi
+desktop/build.log
 
 # Go build output
 backend/aegis-api

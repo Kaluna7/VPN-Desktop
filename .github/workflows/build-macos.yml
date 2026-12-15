@@ -42,12 +42,27 @@ jobs:
           npm test
 
       # No signing certificate in CI, so electron-builder must not look for one
-      # in the runner's keychain. Builds stay unsigned and installable.
+      # in the runner's keychain. Builds stay unsigned and installable. The log
+      # is kept so a failure can be read from the run's summary page.
       - name: Build dmg and pkg
         working-directory: desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run dist:mac
+        run: |
+          set -o pipefail
+          npm run dist:mac 2>&1 | tee build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        working-directory: desktop
+        run: |
+          {
+            echo '### macOS build failed'
+            echo ''
+            echo '```'
+            tail -n 120 build.log 2>/dev/null || echo 'no build.log was written'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

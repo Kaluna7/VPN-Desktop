@@ -16,12 +16,6 @@ extraResources:
       - aegis-helper.exe
       - aegis-helper
       - wireguard-go
-  # Bundled WireGuard installer: the setup installs it silently so a fresh
-  # machine never needs a separate WireGuard download.
-  - from: resources/wireguard
-    to: wireguard
-    filter:
-      - '*.msi'
 asar: true
 npmRebuild: false
 win:
@@ -29,6 +23,14 @@ win:
     - target: nsis
       arch:
         - x64
+  # Bundled WireGuard installer, Windows only: the setup installs it silently so
+  # a fresh machine never needs a separate WireGuard download. It is fetched at
+  # build time by `npm run fetch:wireguard`, so the macOS jobs do not have it.
+  extraResources:
+    - from: resources/wireguard
+      to: wireguard
+      filter:
+        - '*.msi'
   artifactName: AegisVPN-Setup-${version}.${ext}
   signAndEditExecutable: true
   # Code signing is intentionally left to the release environment: set CSC_LINK

@@ -308,7 +308,19 @@ npm run dist:mac
 
 `npm run dist:mac` first runs `scripts/build/build-mac-helper.sh`, which builds
 both macOS helper pieces as universal binaries (Intel and Apple silicon) into
-`desktop/resources/helper`, then produces `desktop/release/AegisVPN-<version>-<arch>.pkg`.
+`desktop/resources/helper`, then produces two installers under
+`desktop/release`: `AegisVPN-<version>-<arch>.dmg` (drag the app to
+Applications) and `AegisVPN-<version>-<arch>.pkg` (adds the LaunchDaemon helper
+described below).
+
+The same build runs in GitHub Actions on every push to `main`
+(`.github/workflows/build-macos.yml`, also startable by hand with
+`workflow_dispatch`): it runs the typecheck and the unit tests, builds both
+installers unsigned (`CSC_IDENTITY_AUTO_DISCOVERY=false`) and uploads them as
+the `AegisVPN-macOS` artifact, downloadable from the run page or with
+`gh run download`. Signed builds only need the release identity added to the
+workflow (`CSC_LINK`, `CSC_KEY_PASSWORD`, and an installer identity for the
+pkg).
 
 The pkg runs `desktop/build/mac/postinstall` as root at the end of installation.
 It calls `aegis-helper install`, which
