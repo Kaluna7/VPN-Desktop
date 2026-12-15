@@ -1,0 +1,503 @@
+//go:build darwin
+
+package wgdmg
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/aegisvpn/helper/internal/wireguard"
+)
+
+const (
+	// nameDir is where wireguard-go publishes the utun name it picked and its
+	// UAPI socket; wg-quick uses the same directory.
+	nameDir      = "/var/run/wireguard"
+	startTimeout = 8 * time.Second
+	pollEvery    = 100 * time.Millisecond
+	stopTimeout  = 4 * time.Second
+)
+
+// Manager runs client tunnels with wireguard-go, one process per tunnel. The
+// commands follow wg-quick's darwin implementation so the routing, DNS and
+// address handling match what WireGuard users already expect.
+type Manager struct {
+	Dir    string // tunnel configs and per tunnel state
+	BinDir string // where wireguard-go lives
+	Runner wireguard.Runner
+
+	mu    sync.Mutex
+	procs map[string]*os.Process
+}
+
+func NewManager(dir, binDir string, r wireguard.Runner) *Manager {
+	return &Manager{Dir: dir, BinDir: binDir, Runner: r, procs: map[string]*os.Process{}}
+}
+
+type tunnelState struct {
+	PID    int               `json:"pid"`
+	Iface  string            `json:"iface"`
+	Routes []string          `json:"routes,omitempty"`
+	// Endpoint is the resolved gateway address whose host route must be
+	// removed again on teardown; it survives the utun interface going away.
+	Endpoint string            `json:"endpoint,omitempty"`
+	DNS      map[string]string `json:"dns,omitempty"`
+	Search   map[string]string `json:"search,omitempty"`
+}
+
+func (m *Manager) statePath(name string) string { return filepath.Join(m.Dir, name+".json") }
+
+// Iface returns the utun interface a tunnel is currently running on.
+func (m *Manager) Iface(name string) string {
+	raw, err := os.ReadFile(m.statePath(name))
+	if err != nil {
+		return ""
+	}
+	var st tunnelState
+	if json.Unmarshal(raw, &st) != nil {
+		return ""
+	}
+	return st.Iface
+}
+
+// Install starts a tunnel: wireguard-go, the config over the wg UAPI socket,
+// then address, MTU, routes and DNS.
+func (m *Manager) Install(ctx context.Context, name, cfgText string) error {
+	if err := wireguard.ValidateName(name); err != nil {
+		return err
+	}
+	if err := wireguard.ValidateConfig(cfgText); err != nil {
+		return err
+	}
+	cfg, err := ParseConfig(cfgText)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(m.Dir, 0o700); err != nil {
+		return fmt.Errorf("create tunnel directory: %w", err)
+	}
+	// Install is idempotent: replacing a tunnel tears the old one down first.
+	if err := m.Remove(ctx, name); err != nil {
+		return err
+	}
+	confPath := filepath.Join(m.Dir, name+".conf")
+	if err := os.WriteFile(confPath, []byte(cfgText), 0o600); err != nil {
+		return fmt.Errorf("write tunnel config: %w", err)
+	}
+	st, err := m.start(ctx, name, cfg)
+	if err != nil {
+		_ = os.Remove(confPath)
+		return err
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(m.statePath(name), raw, 0o600); err != nil {
+		return fmt.Errorf("save tunnel state: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) start(ctx context.Context, name string, cfg Config) (tunnelState, error) {
+	if err := os.MkdirAll(nameDir, 0o755); err != nil {
+		return tunnelState{}, fmt.Errorf("create %s: %w", nameDir, err)
+	}
+	bin := filepath.Join(m.BinDir, "wireguard-go")
+	if _, err := os.Stat(bin); err != nil {
+		return tunnelState{}, fmt.Errorf("wireguard-go is not installed at %s", bin)
+	}
+	nameFile := filepath.Join(nameDir, name+".name")
+	_ = os.Remove(nameFile)
+
+	cmd := exec.Command(bin, "utun")
+	cmd.Env = append(os.Environ(), "WG_TUN_NAME_FILE="+nameFile, "WG_PROCESS_FOREGROUND=1")
+	devnull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return tunnelState{}, fmt.Errorf("open %s: %w", os.DevNull, err)
+	}
+	defer devnull.Close()
+	cmd.Stdout, cmd.Stderr = devnull, devnull
+	if err := cmd.Start(); err != nil {
+		return tunnelState{}, fmt.Errorf("start wireguard-go: %w", err)
+	}
+	// Reap the child so it never lingers as a zombie while the daemon runs.
+	go func() { _ = cmd.Wait() }()
+
+	fail := func(err error) (tunnelState, error) {
+		_ = cmd.Process.Kill()
+		_ = os.Remove(nameFile)
+		return tunnelState{}, err
+	}
+
+	iface, err := waitForIface(nameFile)
+	if err != nil {
+		return fail(err)
+	}
+	sock := filepath.Join(nameDir, iface+".sock")
+	if err := waitForSocket(sock); err != nil {
+		return fail(err)
+	}
+	if err := m.applyConfig(sock, cfg); err != nil {
+		return fail(err)
+	}
+	st := tunnelState{PID: cmd.Process.Pid, Iface: iface}
+	if err := m.configure(ctx, iface, cfg, &st); err != nil {
+		return fail(err)
+	}
+	m.mu.Lock()
+	m.procs[name] = cmd.Process
+	m.mu.Unlock()
+	return st, nil
+}
+
+func waitForIface(nameFile string) (string, error) {
+	deadline := time.Now().Add(startTimeout)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(nameFile)
+		if err == nil {
+			if name := strings.TrimSpace(string(raw)); name != "" {
+				return name, nil
+			}
+		}
+		time.Sleep(pollEvery)
+	}
+	return "", errors.New("wireguard-go did not create an interface")
+}
+
+func waitForSocket(sock string) error {
+	deadline := time.Now().Add(startTimeout)
+	for time.Now().Before(deadline) {
+		if conn, err := net.DialTimeout("unix", sock, time.Second); err == nil {
+			conn.Close()
+			return nil
+		}
+		time.Sleep(pollEvery)
+	}
+	return fmt.Errorf("wireguard-go socket %s never appeared", sock)
+}
+
+// applyConfig pushes the tunnel config to wireguard-go over wg's UAPI socket,
+// which is the same interface the wg(8) tool uses.
+func (m *Manager) applyConfig(sock string, cfg Config) error {
+	request, err := SetRequest(cfg)
+	if err != nil {
+		return err
+	}
+	reply, err := uapi(sock, request)
+	if err != nil {
+		return fmt.Errorf("configure interface: %w", err)
+	}
+	if !strings.Contains(reply, "errno=0") {
+		return fmt.Errorf("wireguard-go refused the configuration: %s", strings.TrimSpace(reply))
+	}
+	return nil
+}
+
+func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *tunnelState) error {
+	gateway := m.defaultGateway(ctx)
+	if err := m.run(ctx, "ifconfig", iface, "inet", cfg.Address, strings.Split(cfg.Address, "/")[0], "alias"); err != nil {
+		return err
+	}
+	if cfg.MTU > 0 {
+		if err := m.run(ctx, "ifconfig", iface, "mtu", strconv.Itoa(cfg.MTU)); err != nil {
+			return err
+		}
+	}
+	if err := m.run(ctx, "ifconfig", iface, "up"); err != nil {
+		return err
+	}
+	routes, err := RoutesFor(cfg.Peer.AllowedIPs)
+	if err != nil {
+		return err
+	}
+	for _, r := range routes {
+		family := "inet"
+		if strings.Contains(r, ":") {
+			family = "inet6"
+		}
+		if err := m.run(ctx, "route", "-q", "-n", "add", "-"+family, r, "-interface", iface); err != nil {
+			return err
+		}
+		st.Routes = append(st.Routes, r)
+	}
+	// The gateway endpoint must keep using the physical route, otherwise the
+	// encrypted packets would be routed into the tunnel they belong to.
+	host, _, err := net.SplitHostPort(cfg.Peer.Endpoint)
+	if err != nil {
+		return fmt.Errorf("endpoint %q: %w", cfg.Peer.Endpoint, err)
+	}
+	host, err = resolveHost(host)
+	if err != nil {
+		return err
+	}
+	if gateway != "" {
+		family := "inet"
+		if strings.Contains(host, ":") {
+			family = "inet6"
+		}
+		if err := m.run(ctx, "route", "-q", "-n", "add", "-"+family, host, "-gateway", gateway); err != nil {
+			return err
+		}
+		st.Endpoint = host
+	}
+	if len(cfg.DNS) > 0 {
+		return m.setDNS(ctx, cfg.DNS, st)
+	}
+	return nil
+}
+
+// defaultGateway reads the current IPv4 default gateway before any route is
+// added, which is what the endpoint route must point at.
+func (m *Manager) defaultGateway(ctx context.Context) string {
+	out, err := m.Runner.Run(ctx, "netstat", "-nr", "-f", "inet")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "default" {
+			continue
+		}
+		if strings.HasPrefix(fields[1], "link#") {
+			continue
+		}
+		return fields[1]
+	}
+	return ""
+}
+
+// setDNS points every enabled network service at the tunnel resolver and
+// remembers the previous values, exactly like wg-quick does, so Remove can put
+// the machine back the way it was.
+func (m *Manager) setDNS(ctx context.Context, servers []string, st *tunnelState) error {
+	services, err := m.services(ctx)
+	if err != nil {
+		return err
+	}
+	if st.DNS == nil {
+		st.DNS = map[string]string{}
+	}
+	if st.Search == nil {
+		st.Search = map[string]string{}
+	}
+	for _, service := range services {
+		if before := m.dnsValue(ctx, "networksetup", "-getdnsservers", service); before != "" {
+			st.DNS[service] = before
+		}
+		if search := m.dnsValue(ctx, "networksetup", "-getsearchdomains", service); search != "" {
+			st.Search[service] = search
+		}
+		args := append([]string{"-setdnsservers", service}, servers...)
+		if err := m.run(ctx, "networksetup", args...); err != nil {
+			return err
+		}
+		if err := m.run(ctx, "networksetup", "-setsearchdomains", service, "Empty"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) dnsValue(ctx context.Context, exe string, args ...string) string {
+	out, err := m.Runner.Run(ctx, exe, args...)
+	if err != nil {
+		return ""
+	}
+	// networksetup prints a sentence with spaces when nothing is configured.
+	if strings.Contains(out, " ") {
+		return "Empty"
+	}
+	return strings.TrimSpace(out)
+}
+
+// services lists the enabled network services; the first line of
+// networksetup -listallnetworkservices is a legend, not a service.
+func (m *Manager) services(ctx context.Context) ([]string, error) {
+	out, err := m.Runner.Run(ctx, "networksetup", "-listallnetworkservices")
+	if err != nil {
+		return nil, err
+	}
+	var services []string
+	for i, line := range strings.Split(out, "\n") {
+		if i == 0 {
+			continue
+		}
+		service := strings.TrimSpace(line)
+		if service == "" || strings.HasPrefix(service, "*") {
+			continue
+		}
+		services = append(services, service)
+	}
+	if len(services) == 0 {
+		return nil, errors.New("no enabled network service found for DNS")
+	}
+	return services, nil
+}
+
+func (m *Manager) run(ctx context.Context, exe string, args ...string) error {
+	_, err := m.Runner.Run(ctx, exe, args...)
+	return err
+}
+
+// Remove tears the tunnel down: the process, then DNS back to what it was.
+func (m *Manager) Remove(ctx context.Context, name string) error {
+	if err := wireguard.ValidateName(name); err != nil {
+		return err
+	}
+	st, ok := m.readState(name)
+	if !ok {
+		_ = os.Remove(filepath.Join(nameDir, name+".name"))
+		return nil
+	}
+	if st.PID > 0 {
+		if err := stopProcess(st.PID); err != nil {
+			return err
+		}
+	}
+	// The tunnel routes vanish with the utun interface, but the host route to
+	// the gateway endpoint stays in the table until it is removed here.
+	if st.Endpoint != "" {
+		family := "inet"
+		if strings.Contains(st.Endpoint, ":") {
+			family = "inet6"
+		}
+		_ = m.run(ctx, "route", "-q", "-n", "delete", "-"+family, st.Endpoint)
+	}
+	for service, value := range st.DNS {
+		_ = m.run(ctx, "networksetup", "-setdnsservers", service, value)
+	}
+	for service, value := range st.Search {
+		_ = m.run(ctx, "networksetup", "-setsearchdomains", service, value)
+	}
+	_ = os.Remove(filepath.Join(nameDir, name+".name"))
+	_ = os.Remove(filepath.Join(nameDir, st.Iface+".sock"))
+	_ = os.Remove(m.statePath(name))
+	_ = os.Remove(filepath.Join(m.Dir, name+".conf"))
+	m.mu.Lock()
+	delete(m.procs, name)
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) readState(name string) (tunnelState, bool) {
+	raw, err := os.ReadFile(m.statePath(name))
+	if err != nil {
+		return tunnelState{}, false
+	}
+	var st tunnelState
+	if json.Unmarshal(raw, &st) != nil {
+		return tunnelState{}, false
+	}
+	return st, true
+}
+
+// Status reports the tunnel as the desktop expects: absent when the process is
+// gone, otherwise the counters and handshake from the UAPI socket.
+func (m *Manager) Status(ctx context.Context, name string) (wireguard.Status, error) {
+	if err := wireguard.ValidateName(name); err != nil {
+		return wireguard.Status{}, err
+	}
+	st, ok := m.readState(name)
+	if !ok || st.PID <= 0 || !alive(st.PID) {
+		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
+	}
+	reply, err := uapi(filepath.Join(nameDir, st.Iface+".sock"), "get=1\n\n")
+	if err != nil {
+		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
+	}
+	parsed, err := ParseUAPI(name, reply)
+	if err != nil {
+		return wireguard.Status{}, err
+	}
+	return parsed, nil
+}
+
+// resolveHost turns the endpoint host into an address: "route -n" needs a
+// literal, and the endpoint may be given as a name.
+func resolveHost(host string) (string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	addrs, err := net.LookupHost(host)
+	if err != nil {
+		return "", fmt.Errorf("endpoint host %q cannot be resolved: %w", host, err)
+	}
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
+			return a, nil
+		}
+	}
+	return addrs[0], nil
+}
+
+func alive(pid int) bool {
+	return syscall.Kill(pid, 0) == nil
+}
+
+// stopProcess ends the wireguard-go process and waits for it to be gone; the
+// routes and the address disappear with the interface.
+func stopProcess(pid int) error {
+	if !alive(pid) {
+		return nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("stop tunnel process %d: %w", pid, err)
+	}
+	deadline := time.Now().Add(stopTimeout)
+	for time.Now().Before(deadline) {
+		if !alive(pid) {
+			return nil
+		}
+		time.Sleep(pollEvery)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("kill tunnel process %d: %w", pid, err)
+	}
+	return nil
+}
+
+// uapi talks to wireguard-go's userspace configuration socket.
+func uapi(sock, request string) (string, error) {
+	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write([]byte(request)); err != nil {
+		return "", err
+	}
+	const maxReply = 256 * 1024
+	var sb strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			sb.Write(buf[:n])
+			if sb.Len() > maxReply {
+				return "", errors.New("uapi reply too large")
+			}
+			if strings.HasSuffix(sb.String(), "\n\n") {
+				break
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return sb.String(), nil
+}

@@ -1,0 +1,70 @@
+appId: com.aegisvpn.desktop
+productName: Aegis VPN
+copyright: Aegis VPN
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+  - '!node_modules/**/*.map'
+extraResources:
+  - from: resources/helper
+    to: helper
+    filter:
+      - aegis-helper.exe
+      - aegis-helper
+      - wireguard-go
+  # Bundled WireGuard installer: the setup installs it silently so a fresh
+  # machine never needs a separate WireGuard download.
+  - from: resources/wireguard
+    to: wireguard
+    filter:
+      - '*.msi'
+asar: true
+npmRebuild: false
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: AegisVPN-Setup-${version}.${ext}
+  signAndEditExecutable: true
+  # Code signing is intentionally left to the release environment: set CSC_LINK
+  # and CSC_KEY_PASSWORD there and electron-builder signs the app and installer.
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  include: build/installer.nsh
+  shortcutName: Aegis VPN
+  uninstallDisplayName: Aegis VPN
+# macOS ships a pkg so the privileged helper (LaunchDaemon) and wireguard-go
+# are installed in one step: the user never installs WireGuard separately.
+mac:
+  category: public.app-category.utilities
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+    - target: pkg
+      arch:
+        - x64
+        - arm64
+  artifactName: AegisVPN-${version}-${arch}.${ext}
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    NSHumanReadableCopyright: Aegis VPN
+pkg:
+  scripts: build/mac
+  allowAnywhere: false
+  allowCurrentUserHome: false
+  installLocation: /Applications
+  overwriteAction: upgrade
+publish: null

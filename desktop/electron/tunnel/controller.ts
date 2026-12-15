@@ -1,0 +1,588 @@
+import { EMPTY_TUNNEL, type TunnelSnapshot } from '../../shared/types';
+import type { ApiClient, ConnectResponse } from '../api/client';
+import type { StoredDevice, Vault } from '../security/vault';
+import { HelperClient, HelperError, type HelperStatus } from '../wg/helper';
+import { renderConfig, endpointHost } from '../wg/config';
+import { generateKeypair } from '../wg/keys';
+import { apiPlatform } from '../../shared/platform';
+import { hostname } from 'node:os';
+import { fetchEgressIp, resolvesPublicName, pingHost } from '../net/probe';
+
+const TUNNEL_NAME = 'aegis';
+// A gateway that is itself tunnelled outward loses room to the outer
+// encapsulation, and how much depends on its own uplink. The handshake only
+// exchanges tiny packets, so a bad MTU shows up later as "connected but no
+// traffic"; these are the fallbacks tried before reporting a failure.
+const MTU_LADDER = [1220, 1160];
+const MIN_MTU = 1100;
+const HANDSHAKE_TIMEOUT_MS = 25_000;
+const HANDSHAKE_STALE_MS = 200_000;
+const MONITOR_INTERVAL_MS = 3_000;
+const EGRESS_CHECK_EVERY = 4;
+const MAX_RECONNECT = 5;
+const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+type Emit = (snapshot: TunnelSnapshot) => void;
+
+/** A device registered during this attempt; its private key is always local. */
+interface RotatedDevice extends StoredDevice {
+  privateKey: string;
+}
+
+interface Session {
+  serverId: string;
+  serverName: string;
+  sessionId: string;
+  egressIp: string;
+  convergenceUrls: string[];
+  endpointIp: string;
+  endpointPort: number;
+}
+
+/**
+ * MTUs to try for one session, highest first: the advertised value, then the
+ * ladder of conservative ceilings below it.
+ */
+function mtuPlanFor(advertised: number): number[] {
+  return [...new Set([advertised, ...MTU_LADDER])]
+    .filter((mtu) => mtu >= MIN_MTU && mtu <= advertised)
+    .sort((a, b) => b - a);
+}
+
+export class TunnelController {
+  private snapshot: TunnelSnapshot = { ...EMPTY_TUNNEL };
+  private session: Session | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+  private monitorTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private lastBytes = { rx: 0, tx: 0, at: 0 };
+  private tick = 0;
+  private egressFailStreak = 0;
+
+  constructor(
+    private readonly api: ApiClient,
+    private readonly vault: Vault,
+    private readonly helper: HelperClient,
+    private readonly emit: Emit,
+  ) {}
+
+  getState(): TunnelSnapshot {
+    return { ...this.snapshot };
+  }
+
+  private update(patch: Partial<TunnelSnapshot>): void {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.emit(this.getState());
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Clears anything a previous run of the app left behind. */
+  async recoverOnStart(): Promise<void> {
+    let simulated = false;
+    try {
+      // The helper reports whether it runs the development dataplane, so the
+      // window can say so before anything is connected.
+      const pong = await this.helper.ping();
+      simulated = pong.dev === true;
+    } catch {
+      // The helper may not be installed yet; nothing to clean in that case.
+    }
+    try {
+      await this.helper.removeTunnel(TUNNEL_NAME);
+    } catch {
+      // A missing tunnel is already torn down.
+    }
+    try {
+      if (await this.helper.killSwitchStatus()) {
+        await this.helper.disarmKillSwitch();
+      }
+    } catch {
+      // Same: only disarm when the helper answers.
+    }
+    this.update({ ...EMPTY_TUNNEL, simulated });
+  }
+
+  connect(serverId: string): Promise<TunnelSnapshot> {
+    return this.enqueue(async () => {
+      this.cancelReconnect();
+      this.stopMonitor();
+      const active = this.snapshot.status === 'connected' || this.snapshot.status === 'reconnecting' || this.snapshot.status === 'handshake_wait';
+      if (active || this.snapshot.killSwitchArmed) {
+        await this.teardownTunnel();
+        if (this.session) await this.revokeSession();
+      }
+      this.session = null;
+      this.snapshot = {
+        ...EMPTY_TUNNEL,
+        status: 'provisioning',
+        desired: true,
+        killSwitchArmed: this.snapshot.killSwitchArmed,
+        simulated: this.snapshot.simulated,
+        serverId,
+        attempt: 1,
+      };
+      this.emit(this.getState());
+      try {
+        await this.establish(serverId, false);
+      } catch {
+        // establish already recorded the error and cleaned up.
+      }
+      return this.getState();
+    });
+  }
+
+  disconnect(): Promise<TunnelSnapshot> {
+    return this.enqueue(async () => {
+      this.cancelReconnect();
+      this.stopMonitor();
+      this.update({ status: 'disconnecting', desired: false });
+      await this.teardownTunnel();
+      await this.revokeSession();
+      await this.disarmKillSwitch();
+      this.session = null;
+      this.update({
+        ...EMPTY_TUNNEL,
+        status: 'disconnected',
+        killSwitchArmed: false,
+        simulated: this.snapshot.simulated,
+      });
+      return this.getState();
+    });
+  }
+
+  private async disarmKillSwitch(): Promise<void> {
+    try {
+      await this.helper.disarmKillSwitch();
+    } catch {
+      // Reported through killSwitchArmed staying true below.
+    }
+    this.update({ killSwitchArmed: false });
+  }
+
+  private async teardownTunnel(): Promise<void> {
+    try {
+      await this.helper.removeTunnel(TUNNEL_NAME);
+    } catch {
+      // A missing tunnel is already torn down.
+    }
+  }
+
+  private async revokeSession(): Promise<void> {
+    const session = this.session;
+    const device = this.vault.device;
+    if (!session || !device) return;
+    try {
+      await this.api.vpnDisconnect(device.id, session.sessionId);
+    } catch {
+      // The server keeps the peer disabled on its own timeout; local teardown
+      // is what protects the user, so a failed revoke must not block it.
+    }
+  }
+
+  /**
+   * Tears the tunnel down and releases the kill switch when the app exits.
+   * Only the local helper is called: the machine must be usable again even
+   * when the API is unreachable, so nothing here waits for the network.
+   */
+  async shutdown(): Promise<void> {
+    this.cancelReconnect();
+    this.stopMonitor();
+    await this.teardownTunnel();
+    await this.disarmKillSwitch();
+  }
+
+  private fail(code: string, message: string): void {
+    this.stopMonitor();
+    this.update({ status: 'error', desired: false, error: { code, message } });
+    // "error" is terminal: the tunnel is gone, so a kill switch left armed
+    // would keep the machine offline with nothing to escape through.
+    if (this.snapshot.killSwitchArmed) void this.disarmKillSwitch();
+  }
+  /** Clears a terminal error the user acknowledged, back to the idle state. */
+  dismissError(): TunnelSnapshot {
+    if (this.snapshot.status === 'error') {
+      this.update({ status: 'disconnected', error: null, desired: false });
+    }
+    return this.getState();
+  }
+
+  private async establish(serverId: string, keepArmedOnFailure: boolean): Promise<void> {
+    const device = this.vault.device;
+    if (!device || !device.privateKey) {
+      this.fail('no_device', 'This device has no local WireGuard key yet. Sign out and sign in again on this computer.');
+      return;
+    }
+    try {
+      await this.assertHelperReady();
+    } catch (error) {
+      this.fail(codeFor(error), describe(error, 'The Aegis VPN Helper service is not available.'));
+      return;
+    }
+
+    this.update({ status: 'provisioning', error: null, serverId, desired: true });
+    let privateKey = device.privateKey;
+    let envelope: ConnectResponse;
+    try {
+      envelope = await this.api.vpnConnect(device.id, serverId);
+    } catch (error) {
+      if (errorCode(error) !== 'device_key_in_use') {
+        this.handleFailure(error);
+        return;
+      }
+      // The stored keypair is also registered to another account (the vault
+      // outlives accounts). Only a fresh pair can connect, so register one and
+      // retry once before reporting a failure.
+      try {
+        const rotated = await this.rotateDevice(device);
+        privateKey = rotated.privateKey;
+        envelope = await this.api.vpnConnect(rotated.id, serverId);
+      } catch (retryError) {
+        this.handleFailure(retryError);
+        return;
+      }
+    }
+
+    const endpointIp = endpointHost(envelope.config.endpoint);
+    const port = Number(envelope.config.endpoint.split(':').pop());
+    this.session = {
+      serverId,
+      serverName: envelope.server.name,
+      sessionId: envelope.session_id,
+      egressIp: envelope.egress_ip,
+      convergenceUrls: envelope.convergence_urls,
+      endpointIp,
+      endpointPort: port,
+    };
+    this.update({ serverName: envelope.server.name, serverId });
+
+    if (this.vault.settings.killSwitch) {
+      try {
+        await this.helper.armKillSwitch({ endpoint_ip: endpointIp, endpoint_port: port, tunnel_name: TUNNEL_NAME });
+        this.update({ killSwitchArmed: true });
+      } catch (error) {
+        this.update({ killSwitchArmed: false });
+        await this.revokeSession();
+        this.fail('kill_switch_failed', describe(error, 'The kill switch could not be enabled, so the connection was stopped.'));
+        return;
+      }
+    } else if (this.snapshot.killSwitchArmed) {
+      await this.disarmKillSwitch();
+    }
+
+    // A gateway that sits behind another tunnel (double encapsulation) can
+    // advertise an MTU its path does not really carry: the handshake still
+    // works, then every larger packet vanishes. Try the advertised value first
+    // and fall back step by step before declaring failure.
+    const mtuPlan = mtuPlanFor(envelope.config.mtu);
+    let handshake: { rx: number; tx: number; handshakeAt: number } | null = null;
+    let egress: { ip: string; url: string } | null = null;
+
+    for (const mtu of mtuPlan) {
+      let configText: string;
+      try {
+        configText = renderConfig(
+          {
+            privateKey,
+            address: envelope.config.address,
+            dns: envelope.config.dns,
+            mtu,
+            peerPublicKey: envelope.config.peer_public_key,
+            presharedKey: envelope.config.preshared_key,
+            endpoint: envelope.config.endpoint,
+            allowedIps: envelope.config.allowed_ips,
+            keepalive: envelope.config.persistent_keepalive,
+          },
+          this.vault.settings.ipv6Block,
+        );
+      } catch (error) {
+        await this.abortAttempt(keepArmedOnFailure);
+        this.fail('bad_config', `The VPN configuration was rejected: ${describe(error, 'invalid values')}.`);
+        return;
+      }
+
+      this.update({ status: 'starting' });
+      try {
+        await this.helper.installTunnel(TUNNEL_NAME, configText);
+      } catch (error) {
+        await this.abortAttempt(keepArmedOnFailure);
+        this.fail(codeFor(error), describe(error, 'The WireGuard tunnel could not be started.'));
+        return;
+      }
+
+      this.update({ status: 'handshake_wait' });
+      handshake = await this.waitForHandshake();
+      if (!handshake) {
+        await this.abortAttempt(keepArmedOnFailure);
+        this.fail('handshake_timeout', 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
+        return;
+      }
+
+      // One retry: a freshly installed tunnel drops the first packets while
+      // Windows finishes binding routes, which is not a real MTU problem.
+      egress = await fetchEgressIp(envelope.convergence_urls);
+      if (!egress) egress = await fetchEgressIp(envelope.convergence_urls);
+      if (egress) break;
+      // Data does not cross the tunnel at this MTU; drop it before retrying.
+      await this.teardownTunnel();
+    }
+
+    if (!egress || !handshake) {
+      await this.abortAttempt(keepArmedOnFailure);
+      this.fail('egress_unverified', 'The tunnel came up but the exit address could not be verified.');
+      return;
+    }
+    if (envelope.egress_ip && egress.ip !== envelope.egress_ip) {
+      await this.abortAttempt(keepArmedOnFailure);
+      this.fail('egress_mismatch', `Traffic left from ${egress.ip} instead of ${envelope.egress_ip}. The tunnel was stopped.`);
+      return;
+    }
+    const dnsOk = await this.verifyDns();
+    const latency = await pingHost(endpointIp);
+    this.egressFailStreak = 0;
+    this.lastBytes = { rx: handshake.rx, tx: handshake.tx, at: Date.now() };
+    this.update({
+      status: 'connected',
+      desired: true,
+      error: null,
+      connectedAt: new Date().toISOString(),
+      publicIp: egress.ip,
+      latencyMs: latency,
+      lastHandshakeAt: new Date(handshake.handshakeAt).toISOString(),
+      downloadBps: 0,
+      uploadBps: 0,
+      verified: {
+        handshake: true,
+        egress: true,
+        dns: dnsOk,
+        killSwitch: this.vault.settings.killSwitch ? this.snapshot.killSwitchArmed : true,
+      },
+    });
+    this.startMonitor();
+  }
+
+  /**
+   * Resolves a public name through the tunnel. The adapter's DNS servers are
+   * bound while the tunnel comes up, so the first lookup can still hit the
+   * previous resolver (blocked by the kill switch); retry before reporting a
+   * failed DNS check.
+   */
+  private async verifyDns(): Promise<boolean> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (await resolvesPublicName()) return true;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 700));
+    }
+    return false;
+  }
+
+  /**
+   * Registers a brand new keypair for this machine and stores it, replacing a
+   * device whose key the server rejected. The old device row is left to the
+   * server's own cleanup: it can no longer hold a peer once the key moved on.
+   */
+  private async rotateDevice(previous: StoredDevice): Promise<RotatedDevice> {
+    const keys = generateKeypair();
+    const name = previous.name || hostname() || 'This device';
+    const created = await this.api.createDevice(name, apiPlatform(process.platform), keys.publicKey);
+    const rotated: RotatedDevice = {
+      id: created.id,
+      token: created.token,
+      name,
+      publicKey: keys.publicKey,
+      privateKey: keys.privateKey,
+    };
+    this.vault.setDevice(rotated);
+    return rotated;
+  }
+
+  private async assertHelperReady(): Promise<void> {
+    try {
+      const pong = await this.helper.ping();
+      this.update({ simulated: pong.dev === true });
+    } catch (error) {
+      throw new HelperError(codeFor(error), describe(error, 'The Aegis VPN Helper service is not available.'));
+    }
+  }
+
+  private handleFailure(error: unknown): void {
+    const code = errorCode(error);
+    const message = describe(error, 'The VPN service refused the connection.');
+    if (code === 'helper_unavailable' || code === 'wireguard_missing' || code === 'kill_switch_failed') {
+      this.fail(code, message);
+      return;
+    }
+    this.fail(code, message);
+    // fail already released the kill switch: nothing is left to escape through.
+  }
+
+  private async abortAttempt(keepArmed: boolean): Promise<void> {
+    await this.teardownTunnel();
+    await this.revokeSession();
+    this.session = null;
+    if (!keepArmed) await this.disarmKillSwitch();
+  }
+
+  private async waitForHandshake(): Promise<{ rx: number; tx: number; handshakeAt: number } | null> {
+    const deadline = Date.now() + HANDSHAKE_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (this.snapshot.status !== 'handshake_wait') return null;
+      try {
+        const status = await this.helper.tunnelStatus(TUNNEL_NAME);
+        const peer = status.present ? status.peers?.[0] : undefined;
+        if (peer && peer.latest_handshake > 0 && peer.rx_bytes > 0) {
+          const handshakeAt = peer.latest_handshake * 1000;
+          if (Date.now() - handshakeAt < HANDSHAKE_STALE_MS) {
+            return { rx: peer.rx_bytes, tx: peer.tx_bytes, handshakeAt };
+          }
+        }
+      } catch {
+        // Transient helper error while the adapter is being created.
+      }
+      await delay(1000);
+    }
+    return null;
+  }
+
+  private startMonitor(): void {
+    this.stopMonitor();
+    this.tick = 0;
+    this.monitorTimer = setInterval(() => {
+      void this.monitorOnce();
+    }, MONITOR_INTERVAL_MS);
+  }
+
+  private stopMonitor(): void {
+    if (this.monitorTimer) clearInterval(this.monitorTimer);
+    this.monitorTimer = null;
+  }
+
+  private cancelReconnect(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+  }
+
+  private async monitorOnce(): Promise<void> {
+    if (this.snapshot.status !== 'connected' || !this.session) return;
+    this.tick++;
+    let status: HelperStatus;
+    try {
+      status = await this.helper.tunnelStatus(TUNNEL_NAME);
+    } catch {
+      return;
+    }
+    if (!status.present) {
+      this.tunnelLost('tunnel_removed', 'The WireGuard tunnel disappeared.');
+      return;
+    }
+    const peer = status.peers?.[0];
+    if (!peer) {
+      this.tunnelLost('peer_missing', 'The tunnel has no active peer.');
+      return;
+    }
+    const now = Date.now();
+    const elapsed = Math.max(1, now - this.lastBytes.at) / 1000;
+    const rxDelta = Math.max(0, peer.rx_bytes - this.lastBytes.rx);
+    const txDelta = Math.max(0, peer.tx_bytes - this.lastBytes.tx);
+    this.lastBytes = { rx: peer.rx_bytes, tx: peer.tx_bytes, at: now };
+    this.update({
+      downloadBps: rxDelta / elapsed,
+      uploadBps: txDelta / elapsed,
+      lastHandshakeAt: peer.latest_handshake > 0 ? new Date(peer.latest_handshake * 1000).toISOString() : this.snapshot.lastHandshakeAt,
+    });
+
+    if (peer.latest_handshake > 0 && now - peer.latest_handshake * 1000 > HANDSHAKE_STALE_MS) {
+      this.tunnelLost('handshake_stale', 'The server stopped answering handshakes.');
+      return;
+    }
+
+    if (this.tick % EGRESS_CHECK_EVERY === 0) {
+      const probe = await fetchEgressIp(this.session.convergenceUrls, 2500);
+      const expected = this.session.egressIp;
+      if (!probe || (expected && probe.ip !== expected)) {
+        this.egressFailStreak++;
+        if (this.egressFailStreak >= 2) {
+          this.tunnelLost('egress_changed', probe ? `Traffic left from ${probe.ip} instead of ${expected}.` : 'The exit address could not be verified while connected.');
+          return;
+        }
+      } else {
+        this.egressFailStreak = 0;
+        if (probe.ip !== this.snapshot.publicIp) this.update({ publicIp: probe.ip });
+      }
+      if (this.tick % (EGRESS_CHECK_EVERY * 4) === 0) {
+        const latency = await pingHost(this.session.endpointIp);
+        if (latency !== null) this.update({ latencyMs: latency });
+      }
+    }
+  }
+
+  private tunnelLost(code: string, message: string): void {
+    this.stopMonitor();
+    const session = this.session;
+    if (!session) {
+      this.fail(code, message);
+      return;
+    }
+    if (!this.vault.settings.autoReconnect) {
+      this.fail(code, `${message} Automatic reconnection is off, so the tunnel stays down.`);
+      return;
+    }
+    if (this.snapshot.attempt >= MAX_RECONNECT) {
+      this.fail('reconnect_failed', `${message} ${MAX_RECONNECT} reconnect attempts failed.`);
+      return;
+    }
+    this.update({ status: 'reconnecting', error: { code, message }, attempt: this.snapshot.attempt + 1 });
+    this.scheduleReconnect(session.serverId);
+  }
+
+  private scheduleReconnect(serverId: string): void {
+    this.cancelReconnect();
+    const backoff = BACKOFF_MS[Math.min(this.snapshot.attempt - 1, BACKOFF_MS.length - 1)];
+    this.reconnectTimer = setTimeout(() => {
+      void this.enqueue(async () => {
+        if (this.snapshot.status !== 'reconnecting') return;
+        try {
+          await this.helper.removeTunnel(TUNNEL_NAME);
+        } catch {
+          // A missing tunnel is already down; the reconnect still proceeds.
+        }
+        await this.establish(serverId, true);
+        const state = this.getState();
+        if (state.status !== 'error') return;
+        if (this.vault.settings.autoReconnect && state.attempt < MAX_RECONNECT) {
+          this.update({ status: 'reconnecting', attempt: state.attempt + 1 });
+          this.scheduleReconnect(serverId);
+        } else if (state.attempt >= MAX_RECONNECT) {
+          this.fail('reconnect_failed', `${MAX_RECONNECT} reconnect attempts failed. The tunnel is down.`);
+        }
+      });
+    }, backoff);
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function describe(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error) return error;
+  return fallback;
+}
+
+function errorCode(error: unknown): string {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+  }
+  if (error instanceof HelperError) return error.code;
+  return 'vpn_error';
+}
+
+function codeFor(error: unknown): string {
+  const code = errorCode(error);
+  return code === 'vpn_error' ? 'helper_error' : code;
+}

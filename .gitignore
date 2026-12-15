@@ -1,0 +1,31 @@
+# Dependencies and build output
+node_modules/
+desktop/dist/
+desktop/dist-electron/
+desktop/release/
+desktop/resources/helper/*.exe
+desktop/resources/helper/aegis-helper
+desktop/resources/helper/wireguard-go
+desktop/resources/wireguard/*.msi
+
+# Go build output
+backend/aegis-api
+gateway/agent/aegis-agent
+helper/aegis-helper
+*.test
+
+# Environment and secrets
+.env
+*.env.local
+azure-pipelines.yml
+
+# WireGuard provider configs carry a private key: keep them out of the repo
+gateway/install/providers/
+wg-*.conf
+
+# OS and editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.grape/

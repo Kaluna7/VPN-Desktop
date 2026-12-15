@@ -1,0 +1,12 @@
+[Unit]
+Description=Aegis VPN desktop client on a virtual display
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/root/aegis/scripts/run-desktop.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

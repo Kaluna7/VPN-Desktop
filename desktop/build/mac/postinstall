@@ -1,0 +1,18 @@
+#!/bin/bash
+# Runs as root at the end of the Aegis VPN pkg install. It registers the
+# privileged helper LaunchDaemon and its wireguard-go binary, so the user never
+# installs WireGuard or anything else separately.
+set -euo pipefail
+
+APP="/Applications/Aegis VPN.app"
+HELPER="$APP/Contents/Resources/helper/aegis-helper"
+
+if [ ! -x "$HELPER" ]; then
+  echo "aegis-helper is missing from $APP" >&2
+  exit 1
+fi
+
+# install copies the helper and wireguard-go into /usr/local/libexec/aegis-vpn
+# and loads the LaunchDaemon; it fails loudly when either is missing.
+"$HELPER" install
+exit 0

@@ -1,0 +1,253 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-display: 'Bricolage Grotesque', 'Segoe UI', system-ui, sans-serif;
+  --font-sans: 'Hanken Grotesk', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', monospace;
+
+  /* Ground, surfaces and lines: deep instrument navy with a trace of brand hue */
+  --color-ground: oklch(0.155 0.022 252);
+  --color-surface: oklch(0.205 0.026 252);
+  --color-raised: oklch(0.25 0.028 252);
+  --color-line: oklch(0.32 0.026 252);
+  --color-line-soft: oklch(0.27 0.024 252);
+
+  /* Ink */
+  --color-ink: oklch(0.965 0.006 250);
+  --color-ink-muted: oklch(0.74 0.02 250);
+  --color-ink-faint: oklch(0.58 0.022 250);
+
+  /* Signal accent: teal for actions and live data */
+  --color-signal: oklch(0.8 0.13 178);
+  --color-signal-strong: oklch(0.86 0.14 178);
+  --color-signal-dim: oklch(0.36 0.055 178);
+  --color-signal-ink: oklch(0.19 0.04 190);
+
+  /* Attention: amber for connecting / degraded */
+  --color-warn: oklch(0.83 0.14 78);
+  --color-warn-dim: oklch(0.36 0.06 78);
+
+  /* Status */
+  --color-danger: oklch(0.68 0.19 22);
+  --color-danger-dim: oklch(0.36 0.08 22);
+  --color-ok: oklch(0.8 0.13 160);
+
+  --radius-panel: 22px;
+  --radius-tile: 14px;
+  --radius-chip: 999px;
+
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --animate-ring-spin: ring-spin 3.2s linear infinite;
+  --animate-ring-pulse: ring-pulse 2.4s var(--ease-out) infinite;
+  --animate-fade-up: fade-up 420ms var(--ease-out) both;
+  --animate-breathe: breathe 4s ease-in-out infinite;
+  --animate-sweep: sweep 2.6s linear infinite;
+  --animate-rise: rise 560ms var(--ease-out) both;
+  --animate-drift-a: drift-a 26s ease-in-out infinite alternate;
+  --animate-drift-b: drift-b 34s ease-in-out infinite alternate;
+  --animate-drift-c: drift-c 30s ease-in-out infinite alternate;
+  --animate-glow: glow 5s ease-in-out infinite;
+}
+
+@keyframes ring-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes ring-pulse {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+@keyframes sweep {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes drift-a {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(9%, 7%, 0) scale(1.14);
+  }
+}
+@keyframes drift-b {
+  from {
+    transform: translate3d(0, 0, 0) scale(1.06);
+  }
+  to {
+    transform: translate3d(-8%, -6%, 0) scale(0.94);
+  }
+}
+@keyframes drift-c {
+  from {
+    transform: translate3d(-5%, 4%, 0) scale(1);
+  }
+  to {
+    transform: translate3d(6%, -5%, 0) scale(1.12);
+  }
+}
+@keyframes glow {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@layer components {
+  /* Glass panel: a faint top sheen over a vertical gradient, sitting on the aurora. */
+  .panel {
+    position: relative;
+    border-radius: var(--radius-panel);
+    border: 1px solid oklch(0.36 0.03 252 / 0.5);
+    background:
+      linear-gradient(180deg, oklch(0.95 0.012 250 / 0.055), transparent 26%),
+      linear-gradient(180deg, oklch(0.245 0.028 252 / 0.72) 0%, oklch(0.185 0.024 252 / 0.78) 100%);
+    box-shadow:
+      inset 0 1px 0 0 oklch(0.95 0.012 250 / 0.05),
+      0 26px 50px -34px oklch(0.05 0.02 252 / 0.95);
+    backdrop-filter: blur(16px) saturate(125%);
+  }
+
+  .panel-tile {
+    border-radius: var(--radius-tile);
+    border: 1px solid oklch(0.34 0.028 252 / 0.46);
+    background:
+      linear-gradient(180deg, oklch(0.95 0.012 250 / 0.04), transparent 40%),
+      linear-gradient(180deg, oklch(0.235 0.026 252 / 0.62), oklch(0.19 0.024 252 / 0.58));
+  }
+
+  /* Fine instrument grid, faded out so it never competes with text. */
+  .bg-grid {
+    background-image:
+      linear-gradient(to right, oklch(0.42 0.03 252 / 0.16) 1px, transparent 1px),
+      linear-gradient(to bottom, oklch(0.42 0.03 252 / 0.16) 1px, transparent 1px);
+    background-size: 46px 46px;
+    mask-image: radial-gradient(120% 80% at 50% 22%, black 0%, transparent 72%);
+  }
+
+  .bg-grain {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+    mix-blend-mode: overlay;
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  /* Tells Chromium the page is dark so native popups (select options, scrollbars)
+     render dark instead of the light system default. */
+  html {
+    color-scheme: dark;
+  }
+  select option {
+    background-color: var(--color-surface);
+    color: var(--color-ink);
+  }
+  body {
+    margin: 0;
+    background: var(--color-ground);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+  button,
+  input,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-signal);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  input {
+    user-select: text;
+  }
+  ::selection {
+    background: var(--color-signal-dim);
+    color: var(--color-ink);
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: oklch(0.36 0.028 252 / 0.75);
+    background-clip: content-box;
+    border: 3px solid transparent;
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: oklch(0.48 0.032 252 / 0.85);
+    background-clip: content-box;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}

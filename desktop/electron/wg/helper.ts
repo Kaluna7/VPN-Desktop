@@ -1,0 +1,146 @@
+import net from 'node:net';
+import crypto from 'node:crypto';
+
+const BS = String.fromCharCode(92);
+// Windows uses a named pipe, macOS a unix socket of the same protocol.
+const HELPER_PATH =
+  process.platform === 'darwin' ? '/var/run/aegis-vpn-helper.sock' : `${BS}${BS}.${BS}pipe${BS}aegis-vpn-helper`;
+
+export interface HelperPeer {
+  public_key: string;
+  endpoint: string;
+  latest_handshake: number;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface HelperStatus {
+  present: boolean;
+  name: string;
+  listen_port: number;
+  peers: HelperPeer[] | null;
+}
+
+export interface KillSwitchArmParams {
+  endpoint_ip: string;
+  endpoint_port: number;
+  tunnel_name: string;
+}
+
+export class HelperError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+interface RawResponse {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: string;
+}
+
+/**
+ * Speaks to the privileged helper service over its restricted named pipe.
+ * The helper accepts a fixed operation list; nothing here can run a command.
+ */
+export class HelperClient {
+  constructor(private readonly timeoutMs = 60_000) {}
+
+  private call<T>(op: string, params: object = {}): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const id = crypto.randomUUID();
+      const socket = net.connect(HELPER_PATH);
+      let buffer = '';
+      let settled = false;
+      const settle = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        socket.destroy();
+        fn();
+      };
+      socket.setTimeout(this.timeoutMs);
+      socket.on('connect', () => {
+        socket.write(JSON.stringify({ id, op, params }) + String.fromCharCode(10));
+      });
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const nl = buffer.indexOf(String.fromCharCode(10));
+        if (nl < 0) return;
+        let parsed: RawResponse;
+        try {
+          parsed = JSON.parse(buffer.slice(0, nl)) as RawResponse;
+        } catch {
+          settle(() => reject(new HelperError('helper_protocol', 'The VPN helper sent an unreadable reply.')));
+          return;
+        }
+        if (parsed.id !== id) {
+          settle(() => reject(new HelperError('helper_protocol', 'The VPN helper replied to a different request.')));
+          return;
+        }
+        if (!parsed.ok) {
+          const message = parsed.error ?? 'The VPN helper refused the operation.';
+          const code = /WireGuard for Windows is not installed|wireguard-go is not installed/.test(message)
+            ? 'wireguard_missing'
+            : 'helper_error';
+          settle(() => reject(new HelperError(code, message)));
+          return;
+        }
+        settle(() => resolve(parsed.result as T));
+      });
+      socket.on('timeout', () => {
+        settle(() => reject(new HelperError('helper_timeout', 'The VPN helper did not answer in time.')));
+      });
+      socket.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') {
+          settle(() =>
+            reject(
+              new HelperError(
+                'helper_unavailable',
+                'The Aegis VPN Helper service is not running. Reinstall Aegis VPN as administrator to restore it.',
+              ),
+            ),
+          );
+          return;
+        }
+        settle(() => reject(new HelperError('helper_error', `VPN helper connection failed: ${err.message}`)));
+      });
+      socket.on('close', () => {
+        if (!settled) {
+          settle(() => reject(new HelperError('helper_closed', 'The VPN helper closed the connection.')));
+        }
+      });
+    });
+  }
+
+  async ping(): Promise<{ version: number; armed: boolean; dev?: boolean }> {
+    return this.call<{ version: number; armed: boolean; dev?: boolean }>('ping');
+  }
+
+  async installTunnel(name: string, config: string): Promise<void> {
+    await this.call<{ installed: boolean }>('tunnel.install', { name, config });
+  }
+
+  async removeTunnel(name: string): Promise<void> {
+    await this.call<{ removed: boolean }>('tunnel.remove', { name });
+  }
+
+  async tunnelStatus(name: string): Promise<HelperStatus> {
+    return this.call<HelperStatus>('tunnel.status', { name });
+  }
+
+  async armKillSwitch(params: KillSwitchArmParams): Promise<void> {
+    await this.call<{ armed: boolean }>('killswitch.arm', params);
+  }
+
+  async disarmKillSwitch(): Promise<void> {
+    await this.call<{ armed: boolean }>('killswitch.disarm');
+  }
+
+  async killSwitchStatus(): Promise<boolean> {
+    const res = await this.call<{ armed: boolean }>('killswitch.status');
+    return res.armed;
+  }
+}
