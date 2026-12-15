@@ -15,8 +15,9 @@ import (
 )
 
 // Version is reported by ping. Raise it when the desktop needs a newer helper:
-// on macOS the app then replaces the installed one.
-const Version = 2
+// on macOS the app then replaces the installed one. Keep HELPER_VERSION in
+// desktop/electron/tunnel/controller.ts and the smoke test equal to it.
+const Version = 3
 
 type Request struct {
 	ID     string          `json:"id"`

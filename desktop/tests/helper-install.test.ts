@@ -9,7 +9,7 @@ function setup(firstPing: () => { version: number; armed: boolean }, repair?: ()
   let pings = 0;
   let apiCalls = 0;
   const helper = {
-    ping: async () => (pings++ === 0 ? firstPing() : { version: 2, armed: false }),
+    ping: async () => (pings++ === 0 ? firstPing() : { version: 3, armed: false }),
     removeTunnel: async () => undefined,
     disarmKillSwitch: async () => undefined,
   } as unknown as HelperClient;

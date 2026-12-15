@@ -10,7 +10,7 @@ import { fetchEgressIp, resolvesPublicName, pingHost } from '../net/probe';
 
 const TUNNEL_NAME = 'aegis';
 // The helper this app was built with; an older one is replaced where possible.
-const HELPER_VERSION = 2;
+const HELPER_VERSION = 3;
 // A gateway that is itself tunnelled outward loses room to the outer
 // encapsulation, and how much depends on its own uplink. The handshake only
 // exchanges tiny packets, so a bad MTU shows up later as "connected but no
