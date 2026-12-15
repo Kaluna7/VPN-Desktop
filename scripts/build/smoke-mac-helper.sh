@@ -40,6 +40,7 @@ sudo pkill -9 -f aegis-vpn/aegis-helper
 python3 scripts/build/smoke_mac_helper.py ping
 
 step="tunnel, kill switch and restoring the network"
-python3 scripts/build/smoke_mac_helper.py tunnel
+(cd scripts/build/smoke-peer && go build -o "$RUNNER_TEMP/smoke-peer" .)
+SMOKE_PEER="$RUNNER_TEMP/smoke-peer" python3 scripts/build/smoke_mac_helper.py tunnel
 
 echo "helper smoke test: ok"

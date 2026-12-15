@@ -148,3 +148,17 @@ func TestRestoreArgsKeepsEveryServer(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRoute(t *testing.T) {
+	cases := map[string]Route{
+		"   route to: 2.25.248.184\ndestination: default\n    gateway: 192.168.1.1\n  interface: en0\n": {"192.168.1.1", "en0"},
+		"   route to: 192.168.1.9\n  interface: en0\n":                                                  {"", "en0"},
+		"    gateway: link#20\n  interface: utun3\n":                                                    {"", "utun3"},
+		"route: writing to routing socket: not in table\n":                                              {},
+	}
+	for out, want := range cases {
+		if got := ParseRoute(out); got != want {
+			t.Fatalf("ParseRoute(%q) = %+v, want %+v", out, got, want)
+		}
+	}
+}

@@ -59,6 +59,41 @@ def pf_enabled():
     return "Status: Enabled" in output("sudo", "pfctl", "-s", "info")
 
 
+def keypair():
+    """An X25519 key pair as raw bytes; the raw key is the last 32 of the DER."""
+    run = lambda *args, **kw: subprocess.run(args, check=True, capture_output=True, **kw).stdout
+    private = run("openssl", "genpkey", "-algorithm", "X25519", "-outform", "DER")
+    public = run("openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER", input=private)
+    return private[-32:], public[-32:]
+
+
+def data():
+    """Pings a live peer through the tunnel with the config the API sends."""
+    address = "10.99.0.1"
+    encode = lambda raw: base64.b64encode(raw).decode()
+    (private, public), (peer_private, peer_public), psk = keypair(), keypair(), os.urandom(32)
+    subprocess.run(["sudo", "ifconfig", "lo0", "alias", address + "/32"], check=True)
+    peer = subprocess.Popen([os.environ["SMOKE_PEER"], "51899", peer_private.hex(), public.hex(), psk.hex()])
+    try:
+        time.sleep(1)
+        call("killswitch.arm", endpoint_ip=address, endpoint_port=51899, tunnel_name="aegis")
+        # The app lowers the MTU and installs again when no data gets through.
+        for mtu in (1280, 1220):
+            call("tunnel.install", name="aegis", config="\n".join([
+                "[Interface]", f"PrivateKey = {encode(private)}", "Address = 10.80.0.3/32", "DNS = 10.80.0.1",
+                f"MTU = {mtu}", "", "[Peer]", f"PublicKey = {encode(peer_public)}", f"PresharedKey = {encode(psk)}",
+                "AllowedIPs = 0.0.0.0/0, ::/0", f"Endpoint = {address}:51899", "PersistentKeepalive = 25", "",
+            ]))
+            wait_for("kill switch rules", lambda: "block drop out all" in output("sudo", "pfctl", "-sr"))
+            if subprocess.run(["ping", "-c", "3", "-t", "8", "1.1.1.1"]).returncode != 0:
+                raise SystemExit(f"no data through the tunnel at MTU {mtu}")
+    finally:
+        call("tunnel.remove", name="aegis")
+        call("killswitch.disarm")
+        peer.kill()
+    print("data through the tunnel: ok", flush=True)
+
+
 def tunnel():
     service = next(iter(dns()))
     # Two servers: restoring them as one argument used to fail.
@@ -85,12 +120,16 @@ def tunnel():
         wait_for("tunnel status", lambda: call("tunnel.status", name="aegis")["present"])
         wait_for("kill switch rules", lambda: "block drop out all" in output("sudo", "pfctl", "-sr"))
         wait_for("handshake packets", lambda: call("tunnel.status", name="aegis")["peers"][0]["tx_bytes"] > 0)
+        route = output("route", "-n", "get", "192.0.2.1")
+        if "utun" in route:
+            raise SystemExit(f"the endpoint is routed into the tunnel: {route}")
         if online():
             raise SystemExit("traffic still leaves outside the tunnel")
         print("tunnel up, kill switch blocks: ok", flush=True)
     finally:
         call("tunnel.remove", name="aegis")
         call("killswitch.disarm")
+    data()
     if dns() != before:
         raise SystemExit(f"DNS was not restored: {before} became {dns()}")
     if pf_enabled() != pf_before:

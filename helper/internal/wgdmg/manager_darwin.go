@@ -210,7 +210,6 @@ func (m *Manager) applyConfig(sock string, cfg Config) error {
 }
 
 func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *tunnelState) error {
-	gateway := m.defaultGateway(ctx)
 	if err := m.run(ctx, "ifconfig", iface, "inet", cfg.Address, strings.Split(cfg.Address, "/")[0], "alias"); err != nil {
 		return err
 	}
@@ -220,6 +219,11 @@ func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *t
 		}
 	}
 	if err := m.run(ctx, "ifconfig", iface, "up"); err != nil {
+		return err
+	}
+	// The endpoint route goes in before the tunnel routes, so no encrypted
+	// packet is ever sent back into the tunnel it belongs to.
+	if err := m.pinEndpoint(ctx, iface, cfg.Peer.Endpoint, st); err != nil {
 		return err
 	}
 	routes, err := RoutesFor(cfg.Peer.AllowedIPs)
@@ -236,50 +240,57 @@ func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *t
 		}
 		st.Routes = append(st.Routes, r)
 	}
-	// The gateway endpoint must keep using the physical route, otherwise the
-	// encrypted packets would be routed into the tunnel they belong to.
-	host, _, err := net.SplitHostPort(cfg.Peer.Endpoint)
-	if err != nil {
-		return fmt.Errorf("endpoint %q: %w", cfg.Peer.Endpoint, err)
-	}
-	host, err = resolveHost(host)
-	if err != nil {
-		return err
-	}
-	if gateway != "" {
-		family := "inet"
-		if strings.Contains(host, ":") {
-			family = "inet6"
-		}
-		if err := m.run(ctx, "route", "-q", "-n", "add", "-"+family, host, "-gateway", gateway); err != nil {
-			return err
-		}
-		st.Endpoint = host
-	}
 	if len(cfg.DNS) > 0 {
 		return m.setDNS(ctx, cfg.DNS, st)
 	}
 	return nil
 }
 
-// defaultGateway reads the current IPv4 default gateway before any route is
-// added, which is what the endpoint route must point at.
-func (m *Manager) defaultGateway(ctx context.Context) string {
-	out, err := m.Runner.Run(ctx, "netstat", "-nr", "-f", "inet")
+// pinEndpoint keeps the gateway endpoint on the route it has now, outside the
+// tunnel. The result is read back: route(8) on macOS reports success even when
+// the kernel refused the change.
+func (m *Manager) pinEndpoint(ctx context.Context, iface, endpoint string, st *tunnelState) error {
+	host, _, err := net.SplitHostPort(endpoint)
 	if err != nil {
-		return ""
+		return fmt.Errorf("endpoint %q: %w", endpoint, err)
 	}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[0] != "default" {
-			continue
-		}
-		if strings.HasPrefix(fields[1], "link#") {
-			continue
-		}
-		return fields[1]
+	if host, err = resolveHost(host); err != nil {
+		return err
 	}
-	return ""
+	family := "-inet"
+	if strings.Contains(host, ":") {
+		family = "-inet6"
+	}
+	lookup := func() Route {
+		out, err := m.Runner.Run(ctx, "route", "-n", "get", family, host)
+		if err != nil {
+			return Route{}
+		}
+		return ParseRoute(out)
+	}
+	if strings.HasPrefix(lookup().Interface, "lo") {
+		// This machine itself: never routed anywhere else.
+		return nil
+	}
+	// A host route left over from another network would win over the new one.
+	_, _ = m.Runner.Run(ctx, "route", "-q", "-n", "delete", family, host)
+	via := lookup()
+	if via.Interface == "" {
+		return fmt.Errorf("no network route to the VPN server %s", host)
+	}
+	target := []string{"-interface", via.Interface}
+	if via.Gateway != "" {
+		target = []string{"-gateway", via.Gateway}
+	}
+	if err := m.run(ctx, "route", append([]string{"-q", "-n", "add", family, host}, target...)...); err != nil {
+		return err
+	}
+	st.Endpoint = host
+	if got := lookup(); got.Interface != via.Interface {
+		return fmt.Errorf("the route to the VPN server %s uses %q instead of %q", host, got.Interface, via.Interface)
+	}
+	log.Printf("tunnel %s: server %s stays on %s via %q", iface, host, via.Interface, via.Gateway)
+	return nil
 }
 
 // setDNS points every enabled network service at the tunnel resolver and
@@ -364,6 +375,11 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	if !ok {
 		_ = os.Remove(filepath.Join(nameDir, name+".name"))
 		return nil
+	}
+	// Sent but nothing received points at the network, nothing sent at routing.
+	if status, err := m.Status(ctx, name); err == nil && len(status.Peers) > 0 {
+		p := status.Peers[0]
+		log.Printf("tunnel %s closing: handshake %d, received %d bytes, sent %d bytes", st.Iface, p.LatestHandshake, p.RxBytes, p.TxBytes)
 	}
 	if st.PID > 0 {
 		if err := stopProcess(st.PID); err != nil {

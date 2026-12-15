@@ -97,16 +97,17 @@ export function isValidIPv4(value: string): boolean {
 export function pingHost(ip: string): Promise<number | null> {
   if (!isValidIPv4(ip)) return Promise.resolve(null);
   return new Promise((resolve) => {
+    const windows = process.platform === 'win32';
     execFile(
-      'ping.exe',
-      ['-n', '1', '-w', '1500', ip],
+      windows ? 'ping.exe' : 'ping',
+      windows ? ['-n', '1', '-w', '1500', ip] : ['-c', '1', ip],
       { timeout: 4000, windowsHide: true },
       (error, stdout) => {
         if (error) {
           resolve(null);
           return;
         }
-        const m = /time[=<]\s*(\d+)\s*ms/i.exec(stdout) ?? /time[=<](\d+)ms/i.exec(stdout);
+        const m = /time[=<]\s*(\d+)(?:\.\d+)?\s*ms/i.exec(stdout) ?? /time[=<](\d+)ms/i.exec(stdout);
         resolve(m ? Math.max(1, Number(m[1])) : null);
       },
     );

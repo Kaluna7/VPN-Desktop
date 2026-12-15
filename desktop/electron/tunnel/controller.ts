@@ -146,8 +146,8 @@ export class TunnelController {
       this.stopMonitor();
       this.update({ status: 'disconnecting', desired: false });
       await this.teardownTunnel();
-      await this.revokeSession();
       await this.disarmKillSwitch();
+      await this.revokeSession();
       this.session = null;
       this.update({
         ...EMPTY_TUNNEL,
@@ -437,9 +437,10 @@ export class TunnelController {
 
   private async abortAttempt(keepArmed: boolean): Promise<void> {
     await this.teardownTunnel();
+    // Released first: while armed it also blocks the API call that revokes.
+    if (!keepArmed) await this.disarmKillSwitch();
     await this.revokeSession();
     this.session = null;
-    if (!keepArmed) await this.disarmKillSwitch();
   }
 
   private async waitForHandshake(): Promise<{ rx: number; tx: number; handshakeAt: number } | null> {

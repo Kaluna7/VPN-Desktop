@@ -242,3 +242,32 @@ func RestoreArgs(flag, service, saved string) []string {
 	}
 	return append([]string{flag, service}, values...)
 }
+
+// Route is where the kernel sends packets for an address.
+type Route struct {
+	Gateway   string
+	Interface string
+}
+
+// ParseRoute reads "route -n get". A directly connected network prints a link
+// description instead of a gateway address, which counts as no gateway.
+func ParseRoute(out string) Route {
+	var r Route
+	for _, line := range strings.Split(out, "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		switch key {
+		case "gateway":
+			address, _, _ := strings.Cut(value, "%")
+			if net.ParseIP(address) != nil {
+				r.Gateway = value
+			}
+		case "interface":
+			r.Interface = value
+		}
+	}
+	return r
+}
