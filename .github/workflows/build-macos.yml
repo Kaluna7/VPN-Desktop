@@ -51,6 +51,7 @@ jobs:
         run: |
           set -o pipefail
           npm run dist:mac 2>&1 | tee build.log
+          bash ../scripts/build/check-mac-installers.sh 2>&1 | tee -a build.log
 
       - name: Publish build log on failure
         if: failure()
@@ -63,6 +64,9 @@ jobs:
             tail -n 120 build.log 2>/dev/null || echo 'no build.log was written'
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          # An annotation is readable without signing in, the log is not.
+          tail -n 25 build.log 2>/dev/null | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' \
+            | sed 's/^/::error title=macOS build log::/'
 
       - name: Upload installers
         uses: actions/upload-artifact@v4

@@ -18,6 +18,7 @@ extraResources:
       - wireguard-go
 asar: true
 npmRebuild: false
+afterPack: ../scripts/build/adhoc-sign.cjs
 win:
   target:
     - target: nsis
@@ -64,7 +65,8 @@ mac:
   extendInfo:
     NSHumanReadableCopyright: Aegis VPN
 pkg:
-  scripts: build/mac
+  # Relative to buildResources (build/), not to the project.
+  scripts: mac
   allowAnywhere: false
   allowCurrentUserHome: false
   installLocation: /Applications
