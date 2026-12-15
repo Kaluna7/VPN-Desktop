@@ -1,9 +1,9 @@
 name: Build macOS
 
-# Produces the macOS installers: a .dmg for each architecture (drag to
-# Applications) and a .pkg that also installs the privileged helper and
-# wireguard-go as a LaunchDaemon, so a Mac never needs WireGuard installed
-# separately. Unsigned: users open it with right-click > Open on first launch.
+# Produces one installer: the .dmg for Apple silicon. The app installs its
+# privileged helper itself on the first connect, after a password prompt.
+# `npm run dist:mac:all` builds the Intel and .pkg variants when needed.
+# Unsigned: macOS asks the user to allow it on first launch.
 on:
   workflow_dispatch:
   push:
@@ -44,14 +44,20 @@ jobs:
       # No signing certificate in CI, so electron-builder must not look for one
       # in the runner's keychain. Builds stay unsigned and installable. The log
       # is kept so a failure can be read from the run's summary page.
-      - name: Build dmg and pkg
+      - name: Build dmg
         working-directory: desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           set -o pipefail
           npm run dist:mac 2>&1 | tee build.log
-          bash ../scripts/build/check-mac-installers.sh 2>&1 | tee -a build.log
+
+      - name: Install from the dmg and drive the helper
+        working-directory: desktop
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          bash ../scripts/build/smoke-mac-helper.sh 2>&1 | tee -a build.log
 
       - name: Publish build log on failure
         if: failure()
@@ -65,15 +71,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           # An annotation is readable without signing in, the log is not.
-          tail -n 25 build.log 2>/dev/null | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' \
+          tail -n 45 build.log 2>/dev/null | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' \
             | sed 's/^/::error title=macOS build log::/'
 
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
-          name: AegisVPN-macOS
-          path: |
-            desktop/release/*.dmg
-            desktop/release/*.pkg
+          name: AegisVPN-macOS-arm64
+          path: desktop/release/*-arm64.dmg
           if-no-files-found: error
           retention-days: 30

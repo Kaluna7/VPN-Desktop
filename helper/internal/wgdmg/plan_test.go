@@ -135,3 +135,16 @@ func TestParseUAPIReadsCounters(t *testing.T) {
 		t.Fatalf("unexpected peer: %+v", p)
 	}
 }
+
+func TestRestoreArgsKeepsEveryServer(t *testing.T) {
+	cases := map[string]string{
+		"1.1.1.1\n8.8.8.8": "-setdnsservers|Wi-Fi|1.1.1.1|8.8.8.8",
+		"Empty":            "-setdnsservers|Wi-Fi|Empty",
+		"":                 "-setdnsservers|Wi-Fi|Empty",
+	}
+	for saved, want := range cases {
+		if got := strings.Join(RestoreArgs("-setdnsservers", "Wi-Fi", saved), "|"); got != want {
+			t.Fatalf("RestoreArgs(%q) = %s, want %s", saved, got, want)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -154,6 +155,9 @@ func (m *Manager) start(ctx context.Context, name string, cfg Config) (tunnelSta
 	}
 	st := tunnelState{PID: cmd.Process.Pid, Iface: iface}
 	if err := m.configure(ctx, iface, cfg, &st); err != nil {
+		// DNS or the endpoint route may already be changed: put them back, or
+		// a failed connect would leave the machine without name resolution.
+		m.restoreNetwork(st)
 		return fail(err)
 	}
 	m.mu.Lock()
@@ -366,21 +370,7 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	// The tunnel routes vanish with the utun interface, but the host route to
-	// the gateway endpoint stays in the table until it is removed here.
-	if st.Endpoint != "" {
-		family := "inet"
-		if strings.Contains(st.Endpoint, ":") {
-			family = "inet6"
-		}
-		_ = m.run(ctx, "route", "-q", "-n", "delete", "-"+family, st.Endpoint)
-	}
-	for service, value := range st.DNS {
-		_ = m.run(ctx, "networksetup", "-setdnsservers", service, value)
-	}
-	for service, value := range st.Search {
-		_ = m.run(ctx, "networksetup", "-setsearchdomains", service, value)
-	}
+	m.restoreNetwork(st)
 	_ = os.Remove(filepath.Join(nameDir, name+".name"))
 	_ = os.Remove(filepath.Join(nameDir, st.Iface+".sock"))
 	_ = os.Remove(m.statePath(name))
@@ -389,6 +379,33 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	delete(m.procs, name)
 	m.mu.Unlock()
 	return nil
+}
+
+// restoreNetwork undoes what outlives the utun interface: the host route to the
+// gateway endpoint and the DNS settings. It has its own deadline, because a
+// cancelled request must not stop the machine from being put back.
+func (m *Manager) restoreNetwork(st tunnelState) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if st.Endpoint != "" {
+		family := "inet"
+		if strings.Contains(st.Endpoint, ":") {
+			family = "inet6"
+		}
+		if err := m.run(ctx, "route", "-q", "-n", "delete", "-"+family, st.Endpoint); err != nil {
+			log.Printf("remove endpoint route: %v", err)
+		}
+	}
+	for service, value := range st.DNS {
+		if err := m.run(ctx, "networksetup", RestoreArgs("-setdnsservers", service, value)...); err != nil {
+			log.Printf("restore DNS of %q: %v", service, err)
+		}
+	}
+	for service, value := range st.Search {
+		if err := m.run(ctx, "networksetup", RestoreArgs("-setsearchdomains", service, value)...); err != nil {
+			log.Printf("restore search domains of %q: %v", service, err)
+		}
+	}
 }
 
 func (m *Manager) readState(name string) (tunnelState, bool) {
@@ -442,8 +459,14 @@ func resolveHost(host string) (string, error) {
 	return addrs[0], nil
 }
 
+// alive reports whether the tunnel process still runs. After a reboot the saved
+// pid may belong to another program, which root must never signal.
 func alive(pid int) bool {
-	return syscall.Kill(pid, 0) == nil
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+	return err == nil && strings.Contains(string(out), "wireguard-go")
 }
 
 // stopProcess ends the wireguard-go process and waits for it to be gone; the

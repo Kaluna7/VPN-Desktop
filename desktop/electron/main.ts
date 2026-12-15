@@ -7,6 +7,7 @@ import { IpcContext, SessionManager, registerIpc, sendToWindow } from './ipc/reg
 import { Vault } from './security/vault';
 import { TunnelController } from './tunnel/controller';
 import { HelperClient } from './wg/helper';
+import { installBundledHelper } from './wg/install';
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL ?? '';
 const RENDERER_DIR = path.join(__dirname, '..', '..', 'dist');
@@ -104,7 +105,15 @@ Fix AEGIS_API_URL in the environment or in the client config file (.env next to 
     }
     const helper = new HelperClient();
     const broadcast = (channel: string, payload: unknown) => sendToWindow(mainWindow, channel, payload);
-    const tunnel = new TunnelController(api, vault, helper, (snapshot) => broadcast('vpn:state-changed', snapshot));
+    const installHelper =
+      process.platform === 'darwin' && app.isPackaged ? () => installBundledHelper(process.resourcesPath) : undefined;
+    const tunnel = new TunnelController(
+      api,
+      vault,
+      helper,
+      (snapshot) => broadcast('vpn:state-changed', snapshot),
+      installHelper,
+    );
     controller = tunnel;
     const ctx: IpcContext = { api, vault, controller: tunnel, isTrustedSender, broadcast };
     const session = new SessionManager(ctx);

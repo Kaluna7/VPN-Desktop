@@ -309,16 +309,18 @@ npm run dist:mac
 
 `npm run dist:mac` first runs `scripts/build/build-mac-helper.sh`, which builds
 both macOS helper pieces as universal binaries (Intel and Apple silicon) into
-`desktop/resources/helper`, then produces two installers under
-`desktop/release`: `AegisVPN-<version>-<arch>.dmg` (drag the app to
-Applications) and `AegisVPN-<version>-<arch>.pkg` (adds the LaunchDaemon helper
-described below).
+`desktop/resources/helper`, then produces `AegisVPN-<version>-arm64.dmg` (Apple
+silicon) under `desktop/release`. Drag the app to Applications; the first
+Connect asks for the Mac password once and installs the helper described below.
+`npm run dist:mac:all` also builds the Intel variant and `.pkg` installers, which
+register the helper during installation.
 
 The same build runs in GitHub Actions on every push to `main`
 (`.github/workflows/build-macos.yml`, also startable by hand with
-`workflow_dispatch`): it runs the typecheck and the unit tests, builds both
-installers unsigned (`CSC_IDENTITY_AUTO_DISCOVERY=false`) and uploads them as
-the `AegisVPN-macOS` artifact, downloadable from the run page or with
+`workflow_dispatch`): it runs the typecheck and the unit tests, builds the
+dmg unsigned (`CSC_IDENTITY_AUTO_DISCOVERY=false`), installs it on the runner to
+check that the helper starts and gives the network back, and uploads it as the
+`AegisVPN-macOS-arm64` artifact, downloadable from the run page or with
 `gh run download`. Signed builds only need the release identity added to the
 workflow (`CSC_LINK`, `CSC_KEY_PASSWORD`, and an installer identity for the
 pkg).

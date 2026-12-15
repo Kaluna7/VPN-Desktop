@@ -14,6 +14,10 @@ import (
 	"github.com/aegisvpn/helper/internal/wireguard"
 )
 
+// Version is reported by ping. Raise it when the desktop needs a newer helper:
+// on macOS the app then replaces the installed one.
+const Version = 2
+
 type Request struct {
 	ID     string          `json:"id"`
 	Op     string          `json:"op"`
@@ -84,7 +88,7 @@ func (h *Handler) Handle(ctx context.Context, req Request) Response {
 func (h *Handler) dispatch(ctx context.Context, req Request) (any, error) {
 	switch req.Op {
 	case "ping":
-		return map[string]any{"version": 1, "armed": h.Firewall.Armed(), "dev": h.Dev}, nil
+		return map[string]any{"version": Version, "armed": h.Firewall.Armed(), "dev": h.Dev}, nil
 
 	case "tunnel.install":
 		var p installParams

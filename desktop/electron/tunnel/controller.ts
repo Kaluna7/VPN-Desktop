@@ -9,6 +9,8 @@ import { hostname } from 'node:os';
 import { fetchEgressIp, resolvesPublicName, pingHost } from '../net/probe';
 
 const TUNNEL_NAME = 'aegis';
+// The helper this app was built with; an older one is replaced where possible.
+const HELPER_VERSION = 2;
 // A gateway that is itself tunnelled outward loses room to the outer
 // encapsulation, and how much depends on its own uplink. The handshake only
 // exchanges tiny packets, so a bad MTU shows up later as "connected but no
@@ -64,6 +66,8 @@ export class TunnelController {
     private readonly vault: Vault,
     private readonly helper: HelperClient,
     private readonly emit: Emit,
+    /** Installs the bundled helper; only given where the app can do that. */
+    private readonly installHelper?: () => Promise<void>,
   ) {}
 
   getState(): TunnelSnapshot {
@@ -218,7 +222,8 @@ export class TunnelController {
       return;
     }
     try {
-      await this.assertHelperReady();
+      // A background reconnect must never pop up a password prompt.
+      await this.assertHelperReady(!keepArmedOnFailure);
     } catch (error) {
       this.fail(codeFor(error), describe(error, 'The Aegis VPN Helper service is not available.'));
       return;
@@ -399,13 +404,24 @@ export class TunnelController {
     return rotated;
   }
 
-  private async assertHelperReady(): Promise<void> {
+  private async assertHelperReady(mayInstall: boolean): Promise<void> {
     try {
-      const pong = await this.helper.ping();
+      const pong = await this.pingOrInstall(mayInstall ? this.installHelper : undefined);
       this.update({ simulated: pong.dev === true });
     } catch (error) {
       throw new HelperError(codeFor(error), describe(error, 'The Aegis VPN Helper service is not available.'));
     }
+  }
+
+  private async pingOrInstall(install?: () => Promise<void>): ReturnType<HelperClient['ping']> {
+    try {
+      const pong = await this.helper.ping();
+      if (!install || pong.dev || pong.version >= HELPER_VERSION) return pong;
+    } catch (error) {
+      if (!install || errorCode(error) !== 'helper_unavailable') throw error;
+    }
+    await install();
+    return this.helper.ping();
   }
 
   private handleFailure(error: unknown): void {

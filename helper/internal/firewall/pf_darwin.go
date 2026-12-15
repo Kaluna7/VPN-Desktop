@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strings"
@@ -25,6 +26,8 @@ type PFKeeper struct {
 	// the rules are applied as soon as the interface appears.
 	Lookup func(tunnel string) string
 
+	// mu also covers applying rules, so a late apply can never land after
+	// Disarm has put the system rules back.
 	mu     sync.Mutex
 	cancel chan struct{}
 }
@@ -36,9 +39,6 @@ func NewPFKeeper(statePath string, r Runner, lookup func(string) string) *PFKeep
 type pfState struct {
 	// Enabled is whether pf was running before the kill switch touched it.
 	Enabled bool `json:"enabled"`
-	// Backup is the filter ruleset that was loaded before arming.
-	Backup string `json:"backup"`
-	Iface  string `json:"iface,omitempty"`
 }
 
 func (k *PFKeeper) rulesPath() string { return k.StatePath + ".pf" }
@@ -48,8 +48,13 @@ func (k *PFKeeper) Armed() bool {
 	return err == nil
 }
 
-// Arm records the current pf state and then blocks all outbound traffic. The
-// rules themselves follow once the tunnel interface exists.
+// systemRules is what macOS loads at boot. Restoring this file is safer than
+// replaying "pfctl -sr" output, which mixes in warnings pf cannot parse back.
+const systemRules = "/etc/pf.conf"
+
+// Arm records the current pf state and starts watching for the tunnel
+// interface: the blocking rules are loaded as soon as it exists. Arming again
+// keeps the recorded state and follows the new endpoint.
 func (k *PFKeeper) Arm(ctx context.Context, p ArmParams) error {
 	ip := net.ParseIP(strings.TrimSpace(p.EndpointIP))
 	if ip == nil || ip.To4() == nil {
@@ -61,83 +66,74 @@ func (k *PFKeeper) Arm(ctx context.Context, p ArmParams) error {
 	if !tunnelNamePattern.MatchString(p.TunnelName) {
 		return errors.New("tunnel name must be lowercase letters, digits and dashes")
 	}
-	if k.Armed() {
-		// Arming twice keeps the original backup.
-		return nil
-	}
-	enabled, err := k.pfEnabled(ctx)
-	if err != nil {
-		return err
-	}
-	backup, err := k.Runner.Run(ctx, "pfctl", "-sr")
-	if err != nil && !isEmptyRuleset(backup) {
-		return fmt.Errorf("read current pf rules: %w", err)
-	}
-	state := pfState{Enabled: enabled, Backup: strings.TrimSpace(backup)}
-	if state.Backup == "" {
-		state.Backup = "none"
-	}
-	raw, err := json.Marshal(state)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(k.StatePath, raw, 0o600); err != nil {
-		return fmt.Errorf("save kill switch state: %w", err)
+	if !k.Armed() {
+		enabled, err := k.pfEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(pfState{Enabled: enabled})
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(k.StatePath, raw, 0o600); err != nil {
+			return fmt.Errorf("save kill switch state: %w", err)
+		}
 	}
 
 	k.mu.Lock()
-	if k.cancel != nil {
-		close(k.cancel)
-	}
+	k.stopWatching()
 	cancel := make(chan struct{})
 	k.cancel = cancel
 	k.mu.Unlock()
 
-	go k.awaitInterface(p, cancel)
+	go k.followInterface(p, cancel)
 	return nil
 }
 
-// awaitInterface applies the ruleset once the tunnel interface shows up. Until
-// then nothing is allowed out, which is the fail-closed direction we want.
-func (k *PFKeeper) awaitInterface(p ArmParams, cancel chan struct{}) {
-	deadline := time.Now().Add(45 * time.Second)
-	for time.Now().Before(deadline) {
+// stopWatching ends the interface watcher; the caller holds mu.
+func (k *PFKeeper) stopWatching() {
+	if k.cancel != nil {
+		close(k.cancel)
+		k.cancel = nil
+	}
+}
+
+// followInterface loads the rules for the interface the tunnel runs on, and
+// again whenever a restarted tunnel comes back on a different one.
+func (k *PFKeeper) followInterface(p ArmParams, cancel chan struct{}) {
+	if k.Lookup == nil {
+		return
+	}
+	applied := ""
+	lastError := ""
+	for {
 		select {
 		case <-cancel:
 			return
 		case <-time.After(200 * time.Millisecond):
 		}
-		if k.Lookup == nil {
-			return
-		}
 		iface := k.Lookup(p.TunnelName)
-		if iface == "" {
+		if iface == "" || iface == applied {
 			continue
+		}
+		k.mu.Lock()
+		if k.cancel != cancel {
+			k.mu.Unlock()
+			return
 		}
 		ctx, cancelCtx := context.WithTimeout(context.Background(), 15*time.Second)
 		err := k.applyRules(ctx, iface, p.EndpointIP, p.EndpointPort)
 		cancelCtx()
+		k.mu.Unlock()
 		if err != nil {
 			// The tunnel may still be settling; try again on the next tick.
+			if err.Error() != lastError {
+				lastError = err.Error()
+				log.Printf("kill switch rules on %s: %v", iface, err)
+			}
 			continue
 		}
-		k.recordIface(iface)
-		return
-	}
-}
-
-func (k *PFKeeper) recordIface(iface string) {
-	raw, err := os.ReadFile(k.StatePath)
-	if err != nil {
-		return
-	}
-	var st pfState
-	if json.Unmarshal(raw, &st) != nil {
-		return
-	}
-	st.Iface = iface
-	if out, err := json.Marshal(st); err == nil {
-		_ = os.WriteFile(k.StatePath, out, 0o600)
+		applied = iface
 	}
 }
 
@@ -169,11 +165,6 @@ func (k *PFKeeper) pfEnabled(ctx context.Context) (bool, error) {
 	return strings.Contains(out, "Status: Enabled"), nil
 }
 
-func isEmptyRuleset(out string) bool {
-	trimmed := strings.TrimSpace(out)
-	return trimmed == "" || strings.Contains(strings.ToLower(trimmed), "no rules")
-}
-
 // ensureHasRulesFile reports whether the rules file we wrote is still there,
 // which tells repair that our ruleset may be the loaded one.
 func (k *PFKeeper) ensureHasRulesFile() bool {
@@ -192,16 +183,15 @@ func (k *PFKeeper) Disarm(ctx context.Context) error {
 	}
 	var st pfState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return fmt.Errorf("kill switch state is unreadable: %w", err)
+		// A half written file must not keep the machine offline: the system
+		// rules with pf off is the macOS default.
+		log.Printf("kill switch state is unreadable, restoring the macOS default: %v", err)
+		st = pfState{}
 	}
 
 	k.mu.Lock()
-	if k.cancel != nil {
-		close(k.cancel)
-		k.cancel = nil
-	}
-	k.mu.Unlock()
-
+	defer k.mu.Unlock()
+	k.stopWatching()
 	if err := k.restore(ctx, st); err != nil {
 		return err
 	}
@@ -210,28 +200,18 @@ func (k *PFKeeper) Disarm(ctx context.Context) error {
 	return nil
 }
 
-// restore loads the ruleset that was active before arming.
+// restore puts the system ruleset back and leaves pf on or off as it was.
 func (k *PFKeeper) restore(ctx context.Context, st pfState) error {
-	if st.Backup == "" || st.Backup == "none" {
-		if _, err := k.Runner.Run(ctx, "pfctl", "-f", "/etc/pf.conf"); err != nil {
-			return fmt.Errorf("reload system pf rules: %w", err)
-		}
-	} else {
-		path := k.rulesPath() + ".backup"
-		if err := os.WriteFile(path, []byte(st.Backup+"\n"), 0o600); err != nil {
-			return fmt.Errorf("write pf backup: %w", err)
-		}
-		defer os.Remove(path)
-		if _, err := k.Runner.Run(ctx, "pfctl", "-f", path); err != nil {
-			return fmt.Errorf("restore pf rules: %w", err)
-		}
+	if _, err := k.Runner.Run(ctx, "pfctl", "-f", systemRules); err != nil {
+		return fmt.Errorf("reload system pf rules: %w", err)
 	}
-	if !st.Enabled {
-		// pf was off before we armed: turn it off again so the machine is
-		// exactly as it was rather than filtering with a different ruleset.
-		if _, err := k.Runner.Run(ctx, "pfctl", "-d"); err != nil {
-			return fmt.Errorf("disable pf: %w", err)
-		}
+	if st.Enabled {
+		return nil
+	}
+	// The attempt may have ended before the rules were loaded, in which case pf
+	// was never switched on and has nothing to switch off.
+	if _, err := k.Runner.Run(ctx, "pfctl", "-d"); err != nil && !strings.Contains(err.Error(), "not enabled") {
+		return fmt.Errorf("disable pf: %w", err)
 	}
 	return nil
 }
@@ -242,7 +222,7 @@ func (k *PFKeeper) EnsureOutboundAllowed(ctx context.Context) error {
 	if !k.ensureHasRulesFile() {
 		return nil
 	}
-	if _, err := k.Runner.Run(ctx, "pfctl", "-f", "/etc/pf.conf"); err != nil {
+	if _, err := k.Runner.Run(ctx, "pfctl", "-f", systemRules); err != nil {
 		return fmt.Errorf("reload system pf rules: %w", err)
 	}
 	_ = os.Remove(k.rulesPath())

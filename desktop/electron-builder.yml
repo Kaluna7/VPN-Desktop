@@ -49,7 +49,11 @@ nsis:
 # are installed in one step: the user never installs WireGuard separately.
 mac:
   category: public.app-category.utilities
-  # No arch here: dist:mac builds x64 and arm64 one after the other. In one run
+  # Lets the app install the helper itself when it was dragged from the dmg.
+  extraResources:
+    - from: build/install-helper.sh
+      to: helper/install-helper.sh
+  # dist:mac builds only the Apple silicon dmg. No arch here: dist:mac:all builds x64 and arm64 one after the other. In one run
   # both pkg builds share a temporary file and break each other.
   target:
     - dmg
@@ -64,6 +68,9 @@ pkg:
   # Relative to buildResources (build/), not to the project.
   scripts: mac
   allowAnywhere: false
+  # Otherwise macOS may install over another copy of the app, for example one in
+  # Downloads, and postinstall finds nothing in /Applications.
+  isRelocatable: false
   allowCurrentUserHome: false
   installLocation: /Applications
   overwriteAction: upgrade

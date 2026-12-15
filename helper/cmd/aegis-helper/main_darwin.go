@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,11 @@ const (
 	plistPath   = "/Library/LaunchDaemons/" + launchLabel + ".plist"
 	// installDir holds the helper and wireguard-go, both root owned.
 	installDir = "/usr/local/libexec/aegis-vpn"
+	// logPath is the only trace a daemon that cannot start leaves behind.
+	logPath = "/Library/Logs/AegisVPN-helper.log"
+	// startWait bounds how long install waits for the helper to answer. launchd
+	// holds a restarted job back for ten seconds, so this must be longer.
+	startWait = 30 * time.Second
 	// killSwitchIdle is how long the kill switch may stay armed without a
 	// client. The app talks to the helper every few seconds, so silence means
 	// it crashed or was killed.
@@ -62,11 +68,17 @@ func run(ctx context.Context) error {
 	if keeper.Armed() {
 		recoverCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		if err := keeper.Disarm(recoverCtx); err != nil {
-			cancel()
-			return fmt.Errorf("restore packet filter after unclean shutdown: %w", err)
+			// Serve anyway: exiting here would restart the daemon forever, with
+			// no socket left to repair anything through. The watchdog retries.
+			log.Printf("restore packet filter after unclean shutdown: %v", err)
+		} else {
+			log.Print("restored packet filter left armed by a previous run")
 		}
 		cancel()
-		log.Print("restored packet filter left armed by a previous run")
+	}
+	// The same goes for DNS and routes of a tunnel that died with the daemon.
+	if err := manager.Remove(ctx, "aegis"); err != nil {
+		log.Printf("remove tunnel left by a previous run: %v", err)
 	}
 	handler := &rpc.Handler{Tunnels: manager, Firewall: keeper}
 	lastSeen := &atomic.Int64{}
@@ -138,6 +150,7 @@ func plist() string {
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>ProcessType</key><string>Background</string>
+	<key>StandardErrorPath</key><string>` + logPath + `</string>
 </dict>
 </plist>
 `
@@ -172,15 +185,49 @@ func installService() error {
 	if err := os.WriteFile(plistPath, []byte(plist()), 0o644); err != nil {
 		return fmt.Errorf("write LaunchDaemon: %w", err)
 	}
-	// Replace a previous registration; bootout fails harmlessly when absent.
+	if err := registerDaemon(); err != nil {
+		return err
+	}
+	return waitForHelper()
+}
+
+// registerDaemon replaces a previous registration. bootout returns before the
+// old job is gone and bootstrap fails while it lingers, so that is retried.
+func registerDaemon() error {
 	_ = exec.Command("launchctl", "bootout", "system/"+launchLabel).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", "system", plistPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("load LaunchDaemon: %w: %s", err, out)
+	// A job disabled once stays disabled across reinstalls until enabled.
+	_ = exec.Command("launchctl", "enable", "system/"+launchLabel).Run()
+	// The old socket would make the wait below succeed too early.
+	_ = os.Remove(sock.Path)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		out, err := exec.Command("launchctl", "bootstrap", "system", plistPath).CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("load LaunchDaemon: %w: %s", err, out)
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	if out, err := exec.Command("launchctl", "kickstart", "-k", "system/"+launchLabel).CombinedOutput(); err != nil {
-		return fmt.Errorf("start helper: %w: %s", err, out)
+}
+
+// waitForHelper makes install fail when the daemon does not come up, instead of
+// reporting a success the app then contradicts.
+func waitForHelper() error {
+	deadline := time.Now().Add(startWait)
+	for {
+		conn, err := net.DialTimeout("unix", sock.Path, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			tail, _ := exec.Command("tail", "-n", "5", logPath).Output()
+			return fmt.Errorf("the helper did not start: %w: %s", err, tail)
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	return nil
 }
 
 func uninstallService() error {

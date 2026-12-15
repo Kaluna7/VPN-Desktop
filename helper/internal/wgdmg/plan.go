@@ -231,3 +231,14 @@ func ParseUAPI(name, out string) (wireguard.Status, error) {
 	}
 	return st, nil
 }
+
+// RestoreArgs builds the networksetup call that puts a saved setting back.
+// networksetup prints one server per line and wants each as its own argument;
+// "Empty" is its word for "nothing configured".
+func RestoreArgs(flag, service, saved string) []string {
+	values := strings.Fields(saved)
+	if len(values) == 0 {
+		values = []string{"Empty"}
+	}
+	return append([]string{flag, service}, values...)
+}
