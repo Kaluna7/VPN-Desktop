@@ -11,6 +11,7 @@ import type { UserInfo } from '../shared/types';
 const USER: UserInfo = { id: 'user-1', email: 'ana@example.com', displayName: 'Ana', role: 'user' };
 
 class FakeVault {
+  imports = [];
   tokens: StoredTokens | null = { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 900_000 };
   device: StoredDevice | undefined;
   email: string | null = USER.email;

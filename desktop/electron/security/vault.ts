@@ -1,6 +1,7 @@
 import { safeStorage } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ImportedConfig } from '../wg/import';
 import { DEFAULT_SETTINGS, type Settings, type UserInfo } from '../../shared/types';
 
 export interface StoredTokens {
@@ -25,6 +26,7 @@ interface VaultFile {
   settings?: Settings;
   email?: string;
   user?: UserInfo;
+  imports?: ImportedConfig[];
 }
 
 const FILE_NAME = 'vault.json';
@@ -94,6 +96,12 @@ export class Vault {
       }
       if (typeof parsed.email === 'string') out.email = parsed.email;
       if (parsed.user && typeof parsed.user === 'object') out.user = parsed.user as UserInfo;
+      if (Array.isArray(parsed.imports)) {
+        out.imports = parsed.imports.flatMap((item) => {
+          const json = typeof item === 'string' ? dec(item) : undefined;
+          return json ? [JSON.parse(json) as ImportedConfig] : [];
+        });
+      }
       this.data = out;
     } catch {
       // A corrupt vault is discarded rather than half-read.
@@ -125,6 +133,8 @@ export class Vault {
       settings: this.data.settings,
       email: this.data.email,
       user: this.data.user,
+      // Whole entries are encrypted: they hold a private key.
+      imports: this.data.imports?.map((item) => enc(JSON.stringify(item))),
     };
     const tmp = this.file + '.tmp';
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
@@ -174,6 +184,16 @@ export class Vault {
 
   setUser(user: UserInfo | undefined): void {
     this.data.user = user;
+    this.persist();
+  }
+
+  /** Configs the user imported; they belong to this computer, not to an account. */
+  get imports(): ImportedConfig[] {
+    return this.data.imports ?? [];
+  }
+
+  setImports(imports: ImportedConfig[]): void {
+    this.data.imports = imports;
     this.persist();
   }
 

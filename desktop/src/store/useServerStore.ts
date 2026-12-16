@@ -8,6 +8,8 @@ interface ServerState {
   error: string | null;
   refresh: () => Promise<void>;
   measurePing: (serverId: string) => Promise<void>;
+  importConfig: () => Promise<void>;
+  removeImported: (serverId: string) => Promise<void>;
 }
 
 export const useServerStore = create<ServerState>((set, get) => ({
@@ -22,6 +24,28 @@ export const useServerStore = create<ServerState>((set, get) => ({
       set({ servers, loading: false });
     } catch (error) {
       set({ loading: false, error: describeError(error) });
+    }
+  },
+
+  importConfig: async () => {
+    set({ error: null });
+    try {
+      const added = await bridge().importConfig();
+      if (!added) return;
+      await get().refresh();
+      await get().measurePing(added.id);
+    } catch (error) {
+      set({ error: describeError(error) });
+    }
+  },
+
+  removeImported: async (serverId) => {
+    set({ error: null });
+    try {
+      await bridge().removeImported(serverId);
+      set({ servers: get().servers.filter((s) => s.id !== serverId) });
+    } catch (error) {
+      set({ error: describeError(error) });
     }
   },
 

@@ -38,6 +38,12 @@ const unavailableBridge: VpnBridge = {
   dismissError: async () => EMPTY_TUNNEL,
   listServers: async () => [],
   measurePing: async () => null,
+  importConfig: async () => {
+    throw new BridgeError('bridge_unavailable', UNAVAILABLE_MESSAGE);
+  },
+  removeImported: async () => {
+    throw new BridgeError('bridge_unavailable', UNAVAILABLE_MESSAGE);
+  },
   getSession: async (): Promise<SessionInfo> => ({
     authenticated: false,
     user: null,

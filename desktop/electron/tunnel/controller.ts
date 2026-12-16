@@ -3,10 +3,11 @@ import type { ApiClient, ConnectResponse } from '../api/client';
 import type { StoredDevice, Vault } from '../security/vault';
 import { HelperClient, HelperError, type HelperPong, type HelperStatus, type RelayTarget } from '../wg/helper';
 import { renderConfig, endpointHost } from '../wg/config';
+import type { ImportedConfig } from '../wg/import';
 import { generateKeypair } from '../wg/keys';
 import { apiPlatform } from '../../shared/platform';
 import { hostname } from 'node:os';
-import { fetchEgressIp, resolveHost, resolvesPublicName, pingHost } from '../net/probe';
+import { fetchEgressIp, resolveHost, resolveHostname, resolvesPublicName, pingHost } from '../net/probe';
 
 const TUNNEL_NAME = 'aegis';
 // The helper this app was built with; an older one is replaced where possible.
@@ -29,6 +30,9 @@ interface Attempt {
   mtu: number;
   relayed: boolean;
 }
+
+const WIREGUARD_BLOCKED =
+  'This network blocks WireGuard, which an imported config needs. Choose another location or another network.';
 
 type Emit = (snapshot: TunnelSnapshot) => void;
 
@@ -55,6 +59,33 @@ function mtuPlanFor(advertised: number): number[] {
   return [...new Set([advertised, ...MTU_LADDER])]
     .filter((mtu) => mtu >= MIN_MTU && mtu <= advertised)
     .sort((a, b) => b - a);
+}
+
+/** An imported config in the shape the API answers with, but without a session. */
+function importedEnvelope(config: ImportedConfig, endpointIp: string): ConnectResponse {
+  return {
+    session_id: '',
+    server: {
+      id: config.id,
+      name: config.name,
+      country_code: config.countryCode,
+      city: '',
+      endpoint: endpointIp,
+      port: config.endpointPort,
+    },
+    config: {
+      address: config.address,
+      dns: config.dns,
+      mtu: config.mtu,
+      peer_public_key: config.peerPublicKey,
+      preshared_key: config.presharedKey,
+      endpoint: `${endpointIp}:${config.endpointPort}`,
+      allowed_ips: ['0.0.0.0/0'],
+      persistent_keepalive: config.keepalive,
+    },
+    egress_ip: '',
+    convergence_urls: [],
+  };
 }
 
 function relayPort(url: string): number {
@@ -193,7 +224,8 @@ export class TunnelController {
   private async revokeSession(): Promise<void> {
     const session = this.session;
     const device = this.vault.device;
-    if (!session || !device) return;
+    // An imported config has no session on the server.
+    if (!session?.sessionId || !device) return;
     try {
       await this.api.vpnDisconnect(device.id, session.sessionId);
     } catch {
@@ -230,8 +262,9 @@ export class TunnelController {
   }
 
   private async establish(serverId: string, keepArmedOnFailure: boolean): Promise<void> {
+    const imported = this.vault.imports.find((c) => c.id === serverId);
     const device = this.vault.device;
-    if (!device || !device.privateKey) {
+    if (!imported && !device?.privateKey) {
       this.fail('no_device', 'This device has no local WireGuard key yet. Sign out and sign in again on this computer.');
       return;
     }
@@ -244,26 +277,15 @@ export class TunnelController {
     }
 
     this.update({ status: 'provisioning', error: null, serverId, desired: true });
-    let privateKey = device.privateKey;
+    let privateKey: string;
     let envelope: ConnectResponse;
     try {
-      envelope = await this.api.vpnConnect(device.id, serverId);
+      ({ privateKey, envelope } = imported
+        ? await this.provisionImported(imported)
+        : await this.provision(device as StoredDevice, serverId));
     } catch (error) {
-      if (errorCode(error) !== 'device_key_in_use') {
-        this.handleFailure(error);
-        return;
-      }
-      // The stored keypair is also registered to another account (the vault
-      // outlives accounts). Only a fresh pair can connect, so register one and
-      // retry once before reporting a failure.
-      try {
-        const rotated = await this.rotateDevice(device);
-        privateKey = rotated.privateKey;
-        envelope = await this.api.vpnConnect(rotated.id, serverId);
-      } catch (retryError) {
-        this.handleFailure(retryError);
-        return;
-      }
+      this.handleFailure(error);
+      return;
     }
 
     const endpointIp = endpointHost(envelope.config.endpoint);
@@ -280,7 +302,8 @@ export class TunnelController {
     this.update({ serverName: envelope.server.name, serverId });
 
     // Resolved up front: later the kill switch or the tunnel owns DNS.
-    const relayIp = this.helperRelays ? await resolveHost(this.api.baseUrl) : null;
+    // The relay only reaches our own gateways, never an imported endpoint.
+    const relayIp = this.helperRelays && !imported ? await resolveHost(this.api.baseUrl) : null;
     const arm = async (relayed: boolean): Promise<boolean> => {
       try {
         await this.helper.armKillSwitch({
@@ -331,7 +354,7 @@ export class TunnelController {
           await this.disarmKillSwitch();
         }
         try {
-          const access = await this.api.relayAccess(this.vault.device?.id ?? device.id);
+          const access = await this.api.relayAccess((this.vault.device ?? (device as StoredDevice)).id);
           relay = { url: access.url, ip: relayIp, access_token: access.accessToken, device_token: access.deviceToken };
         } catch (error) {
           await this.abortAttempt(keepArmedOnFailure);
@@ -383,21 +406,26 @@ export class TunnelController {
       if (!handshake) {
         this.preferRelay = false;
         await this.abortAttempt(keepArmedOnFailure);
-        this.fail('handshake_timeout', 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
+        this.fail('handshake_timeout', imported ? `The VPN server did not answer. ${WIREGUARD_BLOCKED}` : 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
         return;
       }
 
       // One retry: a freshly installed tunnel drops the first packets while
       // Windows finishes binding routes, which is not a real MTU problem.
       egress = await fetchEgressIp(envelope.convergence_urls);
-      const blocked = !egress && canRelay && (await this.nothingReceivedSince(handshake.rx));
+      const blocked = !egress && (canRelay || imported !== undefined) && (await this.nothingReceivedSince(handshake.rx));
       if (!egress && !blocked) egress = await fetchEgressIp(envelope.convergence_urls);
       if (egress) break;
       // Data does not cross the tunnel at this MTU; drop it before retrying.
       await this.teardownTunnel();
+      if (blocked && imported) {
+        await this.abortAttempt(keepArmedOnFailure);
+        this.fail('wireguard_blocked', WIREGUARD_BLOCKED);
+        return;
+      }
       if (blocked || (canRelay && attempts.length === 0)) useRelayNext();
     }
-    this.preferRelay = relayed && egress !== null;
+    if (!imported) this.preferRelay = relayed && egress !== null;
 
     if (!egress || !handshake) {
       await this.abortAttempt(keepArmedOnFailure);
@@ -431,6 +459,29 @@ export class TunnelController {
       },
     });
     this.startMonitor();
+  }
+
+  /** Asks the API for a tunnel on one of our gateways. */
+  private async provision(device: StoredDevice, serverId: string): Promise<{ privateKey: string; envelope: ConnectResponse }> {
+    try {
+      return { privateKey: device.privateKey ?? '', envelope: await this.api.vpnConnect(device.id, serverId) };
+    } catch (error) {
+      if (errorCode(error) !== 'device_key_in_use') throw error;
+      // The stored keypair is also registered to another account (the vault
+      // outlives accounts). Only a fresh pair can connect, so register one and
+      // retry once before reporting a failure.
+      const rotated = await this.rotateDevice(device);
+      return { privateKey: rotated.privateKey, envelope: await this.api.vpnConnect(rotated.id, serverId) };
+    }
+  }
+
+  /** An imported config needs no server of ours, only the endpoint's address. */
+  private async provisionImported(config: ImportedConfig): Promise<{ privateKey: string; envelope: ConnectResponse }> {
+    // While reconnecting, the kill switch may block DNS: keep the known address.
+    const known = this.session?.serverId === config.id ? this.session.endpointIp : null;
+    const ip = known ?? (await resolveHostname(config.endpointHost));
+    if (!ip) throw new HelperError('endpoint_unresolved', `The address of ${config.endpointHost} could not be found. Check the internet connection.`);
+    return { privateKey: config.privateKey, envelope: importedEnvelope(config, ip) };
   }
 
   /**

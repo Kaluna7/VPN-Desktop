@@ -55,6 +55,8 @@ export interface ServerInfo {
   lastHealthAt: string | null;
   /** Ping measured by the desktop client, not the backend. */
   clientPingMs: number | null;
+  /** A config imported on this computer: connects without an Aegis gateway. */
+  imported: boolean;
 }
 
 export interface UserInfo {
@@ -128,6 +130,9 @@ export interface VpnBridge {
   dismissError(): Promise<TunnelSnapshot>;
   listServers(): Promise<ServerInfo[]>;
   measurePing(serverId: string): Promise<number | null>;
+  /** Asks for a .conf file; null when the user closed the dialog. */
+  importConfig(): Promise<ServerInfo | null>;
+  removeImported(serverId: string): Promise<void>;
   getSession(): Promise<SessionInfo>;
   login(input: Credentials): Promise<SessionInfo>;
   register(input: RegisterInput): Promise<SessionInfo>;

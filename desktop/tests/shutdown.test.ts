@@ -41,6 +41,7 @@ function fakeHelper(options: { installError?: boolean } = {}): FakeHelper {
 
 function fakeVault(killSwitch: boolean): Vault {
   return {
+    imports: [],
     device: { id: 'device-1', privateKey: 'A'.repeat(43) + '=' },
     settings: { killSwitch, ipv6Block: false, autoReconnect: false },
   } as unknown as Vault;

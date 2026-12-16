@@ -77,8 +77,12 @@ export async function fetchEgressIp(urls: string[], timeoutMs = 4000): Promise<{
 
 /** IPv4 address of the host in a URL, or null when it cannot be resolved. */
 export async function resolveHost(url: string): Promise<string | null> {
+  return resolveHostname(new URL(url).hostname);
+}
+
+export async function resolveHostname(host: string): Promise<string | null> {
   try {
-    return (await dns.lookup(new URL(url).hostname, { family: 4 })).address;
+    return (await dns.lookup(host, { family: 4 })).address;
   } catch {
     return null;
   }

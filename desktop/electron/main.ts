@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ApiClient } from './api/client';
@@ -32,6 +33,20 @@ function isTrustedSender(event: IpcMainInvokeEvent): boolean {
     }
   }
   return url.startsWith(pathToFileURL(RENDERER_DIR).toString());
+}
+
+/** Lets the user choose a WireGuard config; only the main process reads it. */
+async function pickConfig(): Promise<{ name: string; text: string } | null> {
+  const options: Electron.OpenDialogOptions = {
+    title: 'Import WireGuard config',
+    properties: ['openFile'],
+    filters: [{ name: 'WireGuard config', extensions: ['conf'] }],
+  };
+  const picked = mainWindow ? await dialog.showOpenDialog(mainWindow, options) : await dialog.showOpenDialog(options);
+  const file = picked.canceled ? undefined : picked.filePaths[0];
+  if (!file) return null;
+  if ((await fs.stat(file)).size > 64 * 1024) throw new Error('This file is too large to be a WireGuard config.');
+  return { name: path.basename(file), text: await fs.readFile(file, 'utf8') };
 }
 
 function createWindow(): BrowserWindow {
@@ -115,7 +130,7 @@ Fix AEGIS_API_URL in the environment or in the client config file (.env next to 
       installHelper,
     );
     controller = tunnel;
-    const ctx: IpcContext = { api, vault, controller: tunnel, isTrustedSender, broadcast };
+    const ctx: IpcContext = { api, vault, controller: tunnel, isTrustedSender, broadcast, pickConfig };
     const session = new SessionManager(ctx);
     registerIpc(ctx, session);
 

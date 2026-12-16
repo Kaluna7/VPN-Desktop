@@ -15,6 +15,7 @@ const OLD_DEVICE: StoredDevice = {
 const NEW_DEVICE = { id: '22222222-2222-4222-8222-222222222222', token: 'fresh-token' };
 
 class FakeVault {
+  imports = [];
   device = OLD_DEVICE;
   settings = { killSwitch: false, ipv6Block: false };
   setDevice(next: StoredDevice): void {

@@ -209,3 +209,14 @@ nothing came back and starts the tunnel again through the HTTPS relay
 forwards to the gateway of the device's own session. The helper log
 `/Library/Logs/AegisVPN-helper.log` shows `using the HTTPS relay`, and the
 gateway then lists the peer with a local endpoint.
+
+## Imported configs
+
+Locations > Import config adds a WireGuard `.conf` (for example one downloaded
+from Proton) as a location of its own. The computer then connects straight to
+that server, without an Aegis gateway. The config is stored encrypted on that
+computer only.
+
+- Use one config per computer: two devices with the same key disconnect each other.
+- There is no HTTPS fallback, because the relay only reaches our own gateways.
+  `wireguard_blocked` or `handshake_timeout` means the network drops WireGuard.

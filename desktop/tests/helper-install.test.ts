@@ -20,6 +20,7 @@ function setup(firstPing: () => { version: number; armed: boolean }, repair?: ()
     },
   } as unknown as ApiClient;
   const vault = {
+    imports: [],
     device: { id: 'device-1', privateKey: 'key' },
     settings: { killSwitch: false, ipv6Block: false, autoReconnect: false },
   } as unknown as Vault;

@@ -27,6 +27,7 @@ interface DeviceSet {
 
 /** Same surface the real Vault exposes, without Electron's safeStorage. */
 class MemoryVault {
+  imports = [];
   tokens: TokenSet | undefined;
   device: DeviceSet | undefined;
   settings: Settings = { ...DEFAULT_SETTINGS };

@@ -56,6 +56,7 @@ function setup(options: { relay?: boolean; rx?: number[] } = {}) {
     relayAccess: async () => ({ url: 'https://vpn.example.com/api/v1/vpn/relay/d', accessToken: 'a', deviceToken: 't' }),
   };
   const vault = {
+    imports: [],
     device: { id: 'd', token: 't', privateKey: key.privateKey },
     settings: { killSwitch: true, ipv6Block: false, autoReconnect: false },
   };

@@ -26,6 +26,7 @@ const DEVICE: StoredDevice = {
 };
 
 class FakeVault {
+  imports = [];
   device = DEVICE;
   settings = { killSwitch: false, ipv6Block: false };
   setDevice(next: StoredDevice): void {

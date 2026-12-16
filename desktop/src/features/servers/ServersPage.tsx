@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { Check, Loader2, RefreshCw } from 'lucide-react';
+import { Check, FileUp, Loader2, RefreshCw, Trash2 } from 'lucide-react';
 import { useTunnelStore } from '@/store/useTunnelStore';
 import { useServerStore } from '@/store/useServerStore';
 import { formatPing } from '@/lib/format';
@@ -10,6 +10,8 @@ export function ServersPage() {
   const loading = useServerStore((s) => s.loading);
   const error = useServerStore((s) => s.error);
   const refresh = useServerStore((s) => s.refresh);
+  const importConfig = useServerStore((s) => s.importConfig);
+  const removeImported = useServerStore((s) => s.removeImported);
   const snapshot = useTunnelStore((s) => s.snapshot);
   const connect = useTunnelStore((s) => s.connect);
   const busy = useTunnelStore((s) => s.busy);
@@ -69,7 +71,7 @@ export function ServersPage() {
           const connecting = pending && snapshot.serverId === server.id;
           const unavailable = server.status === 'offline' || server.status === 'maintenance';
           return (
-            <li key={server.id} className="animate-rise" style={{ animationDelay: `${50 + index * 60}ms` }}>
+            <li key={server.id} className="relative animate-rise" style={{ animationDelay: `${50 + index * 60}ms` }}>
               <button
                 type="button"
                 onClick={() => void connect(server.id)}
@@ -78,6 +80,7 @@ export function ServersPage() {
                 className={clsx(
                   'panel-tile flex h-[64px] w-full items-center gap-3.5 px-4 text-left transition-all duration-200 ease-[var(--ease-out)]',
                   'hover:border-line active:scale-[0.99] disabled:cursor-default',
+                  server.imported && 'pr-14',
                   connected
                     ? 'border-signal/45 bg-signal/8'
                     : unavailable
@@ -103,10 +106,39 @@ export function ServersPage() {
                   </span>
                 )}
               </button>
+              {server.imported ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (window.confirm(`Remove ${server.name} from this computer?`)) void removeImported(server.id);
+                  }}
+                  disabled={busy || connected || connecting}
+                  aria-label={`Remove ${server.name}`}
+                  title="Remove"
+                  className="absolute right-2.5 top-1/2 grid h-10 w-10 -translate-y-1/2 place-items-center rounded-full text-ink-faint transition-colors duration-150 hover:bg-danger/10 hover:text-danger disabled:pointer-events-none disabled:opacity-40"
+                >
+                  <Trash2 className="h-4 w-4" aria-hidden />
+                </button>
+              ) : null}
             </li>
           );
         })}
       </ul>
+
+      <button
+        type="button"
+        onClick={() => void importConfig()}
+        disabled={busy}
+        className="flex min-h-[56px] w-full items-center gap-3.5 rounded-[var(--radius-panel)] border border-dashed border-line px-4 py-3 text-left transition-colors duration-150 hover:border-signal/45 hover:bg-raised/30 disabled:opacity-60"
+      >
+        <FileUp className="h-5 w-7 shrink-0 text-ink-muted" aria-hidden />
+        <span className="flex flex-col gap-0.5">
+          <span className="text-[15px] font-medium text-ink">Import config</span>
+          <span className="text-[12px] leading-snug text-ink-faint">
+            Connect straight to your own WireGuard server. The file stays on this computer.
+          </span>
+        </span>
+      </button>
     </div>
   );
 }

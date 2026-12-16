@@ -4,6 +4,7 @@ export interface TunnelConfigInput {
   dns: string[];
   mtu: number;
   peerPublicKey: string;
+  /** Empty when the peer uses none. */
   presharedKey: string;
   endpoint: string;
   allowedIps: string[];
@@ -29,7 +30,7 @@ function assertKey(value: string, label: string): void {
 export function renderConfig(input: TunnelConfigInput, ipv6Block: boolean): string {
   assertKey(input.privateKey, 'private key');
   assertKey(input.peerPublicKey, 'peer public key');
-  assertKey(input.presharedKey, 'preshared key');
+  if (input.presharedKey) assertKey(input.presharedKey, 'preshared key');
   if (!CIDR_RE.test(input.address)) throw new Error('address is not a CIDR');
   const endpoint = ENDPOINT_RE.exec(input.endpoint);
   if (!endpoint) throw new Error('endpoint is not host:port');
@@ -59,7 +60,7 @@ export function renderConfig(input: TunnelConfigInput, ipv6Block: boolean): stri
     '',
     '[Peer]',
     `PublicKey = ${input.peerPublicKey}`,
-    `PresharedKey = ${input.presharedKey}`,
+    ...(input.presharedKey ? [`PresharedKey = ${input.presharedKey}`] : []),
     `AllowedIPs = ${allowed.join(', ')}`,
     `Endpoint = ${input.endpoint}`,
   ];

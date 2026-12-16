@@ -1,4 +1,5 @@
 import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { DEFAULT_SETTINGS, type ServerInfo, type SessionInfo, type Settings, type TunnelSnapshot, type UserInfo } from '../../shared/types';
 import { apiPlatform } from '../../shared/platform';
@@ -7,7 +8,8 @@ import type { ApiClient, ServerRow } from '../api/client';
 import type { Vault } from '../security/vault';
 import type { TunnelController } from '../tunnel/controller';
 import { generateKeypair } from '../wg/keys';
-import { pingHost } from '../net/probe';
+import { parseImportedConfig, type ImportedConfig } from '../wg/import';
+import { pingHost, resolveHostname } from '../net/probe';
 import { loginSchema, registerSchema, serverIdSchema, settingsPatchSchema } from './schemas';
 
 export interface IpcContext {
@@ -16,6 +18,8 @@ export interface IpcContext {
   controller: TunnelController;
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
   broadcast: (channel: string, payload: unknown) => void;
+  /** Opens the file dialog; null when nothing was chosen. */
+  pickConfig?: () => Promise<{ name: string; text: string } | null>;
 }
 
 function toServerInfo(row: ServerRow, ping: number | null): ServerInfo {
@@ -31,6 +35,24 @@ function toServerInfo(row: ServerRow, ping: number | null): ServerInfo {
     capacity: { maxPeers: row.capacity.max_peers, activePeers: row.capacity.active_peers },
     lastHealthAt: row.last_health_at,
     clientPingMs: ping,
+    imported: false,
+  };
+}
+
+function importedInfo(config: ImportedConfig, ping: number | null): ServerInfo {
+  return {
+    id: config.id,
+    slug: config.id,
+    name: config.name,
+    countryCode: config.countryCode,
+    city: '',
+    status: 'online',
+    loadPercent: 0,
+    latencyMs: null,
+    capacity: { maxPeers: 1, activePeers: 0 },
+    lastHealthAt: null,
+    clientPingMs: ping,
+    imported: true,
   };
 }
 
@@ -175,17 +197,69 @@ export class SessionManager {
 
   async refreshServers(): Promise<ServerInfo[]> {
     this.serverRows = await this.ctx.api.listServers();
-    const list = this.serverRows.map((row) => toServerInfo(row, this.pings.get(row.id) ?? null));
+    return this.publish();
+  }
+
+  /** Every location on offer: the configs imported here, then the gateways. */
+  private publish(): ServerInfo[] {
+    const ping = (id: string) => this.pings.get(id) ?? null;
+    const list = [
+      ...this.ctx.vault.imports.map((config) => importedInfo(config, ping(config.id))),
+      ...this.serverRows.map((row) => toServerInfo(row, ping(row.id))),
+    ];
     this.ctx.broadcast('vpn:servers-changed', list);
     return list;
   }
 
+  /** Stores a chosen config on this computer; importing it again replaces it. */
+  async importConfig(): Promise<ServerInfo | null> {
+    const picked = await this.ctx.pickConfig?.();
+    if (!picked) return null;
+    if (!this.ctx.vault.keyStorageAvailable()) {
+      throw new Error('This computer cannot store the key securely, so the config was not imported.');
+    }
+    const parsed = parseImportedConfig(picked.text, picked.name, randomUUID());
+    const others = this.ctx.vault.imports.filter((c) => c.privateKey !== parsed.privateKey);
+    if (others.some((c) => c.name === parsed.name)) {
+      let n = 2;
+      while (others.some((c) => c.name === `${parsed.name} ${n}`)) n += 1;
+      parsed.name = `${parsed.name} ${n}`;
+    }
+    const replaced = this.ctx.vault.imports.find((c) => c.privateKey === parsed.privateKey);
+    if (replaced) parsed.id = replaced.id;
+    this.ctx.vault.setImports([...others, parsed]);
+    this.publish();
+    void this.measurePing(parsed.id);
+    return importedInfo(parsed, null);
+  }
+
+  async removeImported(id: string): Promise<void> {
+    const state = this.ctx.controller.getState();
+    if (state.serverId === id && state.desired) await this.ctx.controller.disconnect();
+    this.ctx.vault.setImports(this.ctx.vault.imports.filter((c) => c.id !== id));
+    this.publish();
+  }
+
   async servers(): Promise<ServerInfo[]> {
     if (!this.ctx.vault.tokens) return [];
-    return this.refreshServers();
+    try {
+      return await this.refreshServers();
+    } catch (error) {
+      // Imported configs work without the API, so an outage must not hide them.
+      if (!this.ctx.vault.imports.length) throw error;
+      return this.publish();
+    }
   }
 
   async measurePing(serverId: string): Promise<number | null> {
+    const imported = this.ctx.vault.imports.find((c) => c.id === serverId);
+    if (imported) {
+      const ip = await resolveHostname(imported.endpointHost);
+      const ms = ip ? await pingHost(ip) : null;
+      this.pings.set(serverId, ms);
+      this.publish();
+      return ms;
+    }
     let row = this.serverRows.find((s) => s.id === serverId);
     if (!row) {
       await this.refreshServers();
@@ -194,7 +268,7 @@ export class SessionManager {
     if (!row) return null;
     const ping = await pingHost(row.endpoint);
     this.pings.set(serverId, ping);
-    this.ctx.broadcast('vpn:servers-changed', this.serverRows.map((r) => toServerInfo(r, this.pings.get(r.id) ?? null)));
+    this.publish();
     return ping;
   }
 
@@ -231,6 +305,8 @@ export function registerIpc(ctx: IpcContext, session: SessionManager): void {
   handle('vpn:dismissError', () => ctx.controller.dismissError());
   handle('vpn:servers', () => session.servers());
   handle('vpn:ping', (_e, payload) => session.measurePing(serverIdSchema.parse(payload).serverId));
+  handle('vpn:import', () => session.importConfig());
+  handle('vpn:removeImported', (_e, payload) => session.removeImported(serverIdSchema.parse(payload).serverId));
 
   handle('auth:session', () => session.ready());
   handle('auth:login', async (_e, payload) => {
