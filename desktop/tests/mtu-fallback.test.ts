@@ -6,6 +6,7 @@ vi.mock('../electron/net/probe', () => ({
   fetchEgressIp: (...args: unknown[]) => fetchEgressIp(...args),
   resolvesPublicName: () => resolvesPublicName(),
   pingHost: vi.fn(async () => 20),
+  resolveHost: vi.fn(async () => '203.0.113.9'),
 }));
 
 import type { StoredDevice, Vault } from '../electron/security/vault';

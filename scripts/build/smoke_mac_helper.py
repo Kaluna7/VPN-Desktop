@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -33,7 +34,7 @@ def wait_for(what, check, seconds=25):
 
 def answers():
     try:
-        return call("ping")["version"] >= 3
+        return call("ping")["version"] >= 4
     except OSError:
         return False
 
@@ -67,6 +68,31 @@ def keypair():
     return private[-32:], public[-32:]
 
 
+def relay_rules():
+    """A TCP connection opened before the kill switch rules must survive them."""
+    with socket.create_connection(("api.github.com", 443), timeout=10) as raw:
+        address = raw.getpeername()[0]
+        conn = ssl.create_default_context().wrap_socket(raw, server_hostname="api.github.com")
+        call("killswitch.arm", endpoint_ip=address, endpoint_port=51820, tunnel_name="aegis", relay_port=443)
+        try:
+            (private, _), (_, peer_public) = keypair(), keypair()
+            encode = lambda data: base64.b64encode(data).decode()
+            call("tunnel.install", name="aegis", config="\n".join([
+                "[Interface]", f"PrivateKey = {encode(private)}", "Address = 10.80.0.3/32", "DNS = 10.80.0.1", "MTU = 1280",
+                "", "[Peer]", f"PublicKey = {encode(peer_public)}", f"PresharedKey = {encode(os.urandom(32))}",
+                "AllowedIPs = 0.0.0.0/0, ::/0", f"Endpoint = {address}:51820", "",
+            ]))
+            wait_for("relay rules", lambda: "no state" in output("sudo", "pfctl", "-sr"))
+            time.sleep(1)
+            conn.sendall(b"GET /zen HTTP/1.1\r\nHost: api.github.com\r\nUser-Agent: smoke\r\nConnection: close\r\n\r\n")
+            if not conn.recv(1024).startswith(b"HTTP/1.1"):
+                raise SystemExit("no answer on the relay's kind of connection")
+        finally:
+            call("tunnel.remove", name="aegis")
+            call("killswitch.disarm")
+    print("relay connection outside the tunnel: ok", flush=True)
+
+
 def data():
     """Pings a live peer through the tunnel with the config the API sends."""
     address = "10.99.0.1"
@@ -78,15 +104,18 @@ def data():
         time.sleep(1)
         call("killswitch.arm", endpoint_ip=address, endpoint_port=51899, tunnel_name="aegis")
         # The app lowers the MTU and installs again when no data gets through.
-        for mtu in (1280, 1220):
-            call("tunnel.install", name="aegis", config="\n".join([
+        relay = {"url": "http://127.0.0.1:51880/relay", "ip": "127.0.0.1", "access_token": "a", "device_token": "d"}
+        for mtu, extra in ((1280, {}), (1220, {}), (1280, {"relay": relay})):
+            # Through the relay the configured endpoint must not be used at all.
+            endpoint = "192.0.2.1:9" if extra else f"{address}:51899"
+            call("tunnel.install", name="aegis", **extra, config="\n".join([
                 "[Interface]", f"PrivateKey = {encode(private)}", "Address = 10.80.0.3/32", "DNS = 10.80.0.1",
                 f"MTU = {mtu}", "", "[Peer]", f"PublicKey = {encode(peer_public)}", f"PresharedKey = {encode(psk)}",
-                "AllowedIPs = 0.0.0.0/0, ::/0", f"Endpoint = {address}:51899", "PersistentKeepalive = 25", "",
+                "AllowedIPs = 0.0.0.0/0, ::/0", f"Endpoint = {endpoint}", "PersistentKeepalive = 25", "",
             ]))
             wait_for("kill switch rules", lambda: "block drop out all" in output("sudo", "pfctl", "-sr"))
             if subprocess.run(["ping", "-c", "3", "-t", "8", "1.1.1.1"]).returncode != 0:
-                raise SystemExit(f"no data through the tunnel at MTU {mtu}")
+                raise SystemExit(f"no data through the tunnel at MTU {mtu} {extra}")
     finally:
         call("tunnel.remove", name="aegis")
         call("killswitch.disarm")
@@ -130,6 +159,7 @@ def tunnel():
         call("tunnel.remove", name="aegis")
         call("killswitch.disarm")
     data()
+    relay_rules()
     if dns() != before:
         raise SystemExit(f"DNS was not restored: {before} became {dns()}")
     if pf_enabled() != pf_before:

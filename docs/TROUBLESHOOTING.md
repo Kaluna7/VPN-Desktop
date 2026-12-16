@@ -201,3 +201,11 @@ peer <key> remove` work but bypass the audit trail.
   `test` because the suite recreates the schema.
 - Desktop tests run with `npm test` in `desktop/` (vitest).
 - Gateway installer checks: `bash gateway/install/verify-gateway.sh`.
+
+**The handshake works but no data arrives.**
+Some networks drop WireGuard after its handshake. On macOS the app notices that
+nothing came back and starts the tunnel again through the HTTPS relay
+(`GET /api/v1/vpn/relay/{device_id}`, upgraded to `aegis-wireguard`), which only
+forwards to the gateway of the device's own session. The helper log
+`/Library/Logs/AegisVPN-helper.log` shows `using the HTTPS relay`, and the
+gateway then lists the peer with a local endpoint.

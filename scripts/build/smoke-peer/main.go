@@ -6,7 +6,10 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"io"
 	"log"
+	"net"
+	"net/http"
 	"os"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -29,10 +32,51 @@ func main() {
 	if err := dev.Up(); err != nil {
 		log.Fatal(err)
 	}
+	go func() { log.Fatal(http.ListenAndServe("127.0.0.1:51880", relayTo("127.0.0.1:"+os.Args[1]))) }()
 	fmt.Println("ready")
 	for packet := range tun.Inbound {
 		if reply := echoReply(packet); reply != nil {
 			tun.Outbound <- reply
+		}
+	}
+}
+
+// relayTo stands in for the control plane's relay endpoint: length-prefixed
+// packets on an upgraded connection, forwarded as datagrams.
+func relayTo(peer string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		udp, err := net.Dial("udp", peer)
+		if err != nil {
+			return
+		}
+		defer udp.Close()
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: aegis-wireguard\r\n\r\n")
+		go func() {
+			buf := make([]byte, 4098)
+			for {
+				n, err := udp.Read(buf[2:])
+				if err != nil {
+					return
+				}
+				binary.BigEndian.PutUint16(buf, uint16(n))
+				_, _ = conn.Write(buf[:2+n])
+			}
+		}()
+		for {
+			var head [2]byte
+			if _, err := io.ReadFull(rw, head[:]); err != nil {
+				return
+			}
+			packet := make([]byte, binary.BigEndian.Uint16(head[:]))
+			if _, err := io.ReadFull(rw, packet); err != nil {
+				return
+			}
+			_, _ = udp.Write(packet)
 		}
 	}
 }

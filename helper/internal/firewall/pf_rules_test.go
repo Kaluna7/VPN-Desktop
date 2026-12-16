@@ -6,7 +6,7 @@ import (
 )
 
 func TestPFRulesAllowOnlyTunnelEndpointAndDHCP(t *testing.T) {
-	rules, err := PFRules("utun4", "203.0.113.10", 51820)
+	rules, err := PFRules("utun4", "203.0.113.10", 51820, 0)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -40,8 +40,27 @@ func TestPFRulesRejectBadInput(t *testing.T) {
 		{"utun4", "203.0.113.10", 0},
 	}
 	for _, c := range cases {
-		if _, err := PFRules(c.iface, c.ip, c.port); err == nil {
+		if _, err := PFRules(c.iface, c.ip, c.port, 0); err == nil {
 			t.Fatalf("expected %+v to be rejected", c)
+		}
+	}
+}
+
+func TestPFRulesAllowTheRelayOnlyWhenUsed(t *testing.T) {
+	without, _ := PFRules("utun4", "203.0.113.10", 51820, 0)
+	if strings.Contains(without, "proto tcp") {
+		t.Fatalf("no relay, no TCP rule:\n%s", without)
+	}
+	with, err := PFRules("utun4", "203.0.113.10", 51820, 443)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"pass out quick proto tcp from any to 203.0.113.10 port 443 no state",
+		"pass in quick proto tcp from 203.0.113.10 port 443 to any no state",
+	} {
+		if at := strings.Index(with, want); at < 0 || at > strings.Index(with, "block drop out all") {
+			t.Fatalf("missing or after the block: %q\n%s", want, with)
 		}
 	}
 }

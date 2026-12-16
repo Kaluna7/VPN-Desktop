@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aegisvpn/helper/internal/relay"
 	"github.com/aegisvpn/helper/internal/wireguard"
 )
 
@@ -40,10 +41,12 @@ type Manager struct {
 
 	mu    sync.Mutex
 	procs map[string]*os.Process
+	// relays holds the HTTPS relay of each tunnel that uses one.
+	relays map[string]*relay.Client
 }
 
 func NewManager(dir, binDir string, r wireguard.Runner) *Manager {
-	return &Manager{Dir: dir, BinDir: binDir, Runner: r, procs: map[string]*os.Process{}}
+	return &Manager{Dir: dir, BinDir: binDir, Runner: r, procs: map[string]*os.Process{}, relays: map[string]*relay.Client{}}
 }
 
 type tunnelState struct {
@@ -75,6 +78,15 @@ func (m *Manager) Iface(name string) string {
 // Install starts a tunnel: wireguard-go, the config over the wg UAPI socket,
 // then address, MTU, routes and DNS.
 func (m *Manager) Install(ctx context.Context, name, cfgText string) error {
+	return m.install(ctx, name, cfgText, nil)
+}
+
+// InstallRelay starts the same tunnel with its packets carried over HTTPS.
+func (m *Manager) InstallRelay(ctx context.Context, name, cfgText string, target relay.Target) error {
+	return m.install(ctx, name, cfgText, &target)
+}
+
+func (m *Manager) install(ctx context.Context, name, cfgText string, target *relay.Target) error {
 	if err := wireguard.ValidateName(name); err != nil {
 		return err
 	}
@@ -96,8 +108,26 @@ func (m *Manager) Install(ctx context.Context, name, cfgText string) error {
 	if err := os.WriteFile(confPath, []byte(cfgText), 0o600); err != nil {
 		return fmt.Errorf("write tunnel config: %w", err)
 	}
-	st, err := m.start(ctx, name, cfg)
+	// outside is the address that must stay reachable outside the tunnel.
+	outside, _, err := net.SplitHostPort(cfg.Peer.Endpoint)
 	if err != nil {
+		return fmt.Errorf("endpoint %q: %w", cfg.Peer.Endpoint, err)
+	}
+	if target != nil {
+		client, err := relay.Open(ctx, *target)
+		if err != nil {
+			_ = os.Remove(confPath)
+			return err
+		}
+		m.mu.Lock()
+		m.relays[name] = client
+		m.mu.Unlock()
+		cfg.Peer.Endpoint, outside = client.Endpoint, target.IP
+		log.Printf("tunnel %s: using the HTTPS relay at %s", name, target.IP)
+	}
+	st, err := m.start(ctx, name, cfg, outside)
+	if err != nil {
+		m.closeRelay(name)
 		_ = os.Remove(confPath)
 		return err
 	}
@@ -111,7 +141,7 @@ func (m *Manager) Install(ctx context.Context, name, cfgText string) error {
 	return nil
 }
 
-func (m *Manager) start(ctx context.Context, name string, cfg Config) (tunnelState, error) {
+func (m *Manager) start(ctx context.Context, name string, cfg Config, outside string) (tunnelState, error) {
 	if err := os.MkdirAll(nameDir, 0o755); err != nil {
 		return tunnelState{}, fmt.Errorf("create %s: %w", nameDir, err)
 	}
@@ -154,7 +184,7 @@ func (m *Manager) start(ctx context.Context, name string, cfg Config) (tunnelSta
 		return fail(err)
 	}
 	st := tunnelState{PID: cmd.Process.Pid, Iface: iface}
-	if err := m.configure(ctx, iface, cfg, &st); err != nil {
+	if err := m.configure(ctx, iface, cfg, outside, &st); err != nil {
 		// DNS or the endpoint route may already be changed: put them back, or
 		// a failed connect would leave the machine without name resolution.
 		m.restoreNetwork(st)
@@ -209,7 +239,7 @@ func (m *Manager) applyConfig(sock string, cfg Config) error {
 	return nil
 }
 
-func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *tunnelState) error {
+func (m *Manager) configure(ctx context.Context, iface string, cfg Config, outside string, st *tunnelState) error {
 	if err := m.run(ctx, "ifconfig", iface, "inet", cfg.Address, strings.Split(cfg.Address, "/")[0], "alias"); err != nil {
 		return err
 	}
@@ -223,7 +253,7 @@ func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *t
 	}
 	// The endpoint route goes in before the tunnel routes, so no encrypted
 	// packet is ever sent back into the tunnel it belongs to.
-	if err := m.pinEndpoint(ctx, iface, cfg.Peer.Endpoint, st); err != nil {
+	if err := m.pinEndpoint(ctx, iface, outside, st); err != nil {
 		return err
 	}
 	routes, err := RoutesFor(cfg.Peer.AllowedIPs)
@@ -250,11 +280,8 @@ func (m *Manager) configure(ctx context.Context, iface string, cfg Config, st *t
 // tunnel. The result is read back: route(8) on macOS reports success even when
 // the kernel refused the change.
 func (m *Manager) pinEndpoint(ctx context.Context, iface, endpoint string, st *tunnelState) error {
-	host, _, err := net.SplitHostPort(endpoint)
+	host, err := resolveHost(endpoint)
 	if err != nil {
-		return fmt.Errorf("endpoint %q: %w", endpoint, err)
-	}
-	if host, err = resolveHost(host); err != nil {
 		return err
 	}
 	family := "-inet"
@@ -371,6 +398,7 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	if err := wireguard.ValidateName(name); err != nil {
 		return err
 	}
+	defer m.closeRelay(name)
 	st, ok := m.readState(name)
 	if !ok {
 		_ = os.Remove(filepath.Join(nameDir, name+".name"))
@@ -421,6 +449,15 @@ func (m *Manager) restoreNetwork(st tunnelState) {
 		if err := m.run(ctx, "networksetup", RestoreArgs("-setsearchdomains", service, value)...); err != nil {
 			log.Printf("restore search domains of %q: %v", service, err)
 		}
+	}
+}
+
+func (m *Manager) closeRelay(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if client := m.relays[name]; client != nil {
+		client.Close()
+		delete(m.relays, name)
 	}
 }
 

@@ -75,6 +75,15 @@ export async function fetchEgressIp(urls: string[], timeoutMs = 4000): Promise<{
   return null;
 }
 
+/** IPv4 address of the host in a URL, or null when it cannot be resolved. */
+export async function resolveHost(url: string): Promise<string | null> {
+  try {
+    return (await dns.lookup(new URL(url).hostname, { family: 4 })).address;
+  } catch {
+    return null;
+  }
+}
+
 export async function resolvesPublicName(host = 'cloudflare.com', timeoutMs = 4000): Promise<boolean> {
   try {
     // dns.lookup goes through the operating system's resolver, which is the one

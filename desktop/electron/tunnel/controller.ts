@@ -1,16 +1,16 @@
 import { EMPTY_TUNNEL, type TunnelSnapshot } from '../../shared/types';
 import type { ApiClient, ConnectResponse } from '../api/client';
 import type { StoredDevice, Vault } from '../security/vault';
-import { HelperClient, HelperError, type HelperStatus } from '../wg/helper';
+import { HelperClient, HelperError, type HelperPong, type HelperStatus, type RelayTarget } from '../wg/helper';
 import { renderConfig, endpointHost } from '../wg/config';
 import { generateKeypair } from '../wg/keys';
 import { apiPlatform } from '../../shared/platform';
 import { hostname } from 'node:os';
-import { fetchEgressIp, resolvesPublicName, pingHost } from '../net/probe';
+import { fetchEgressIp, resolveHost, resolvesPublicName, pingHost } from '../net/probe';
 
 const TUNNEL_NAME = 'aegis';
 // The helper this app was built with; an older one is replaced where possible.
-const HELPER_VERSION = 3;
+const HELPER_VERSION = 4;
 // A gateway that is itself tunnelled outward loses room to the outer
 // encapsulation, and how much depends on its own uplink. The handshake only
 // exchanges tiny packets, so a bad MTU shows up later as "connected but no
@@ -23,6 +23,12 @@ const MONITOR_INTERVAL_MS = 3_000;
 const EGRESS_CHECK_EVERY = 4;
 const MAX_RECONNECT = 5;
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+/** One way to bring the tunnel up: an MTU, directly or through the relay. */
+interface Attempt {
+  mtu: number;
+  relayed: boolean;
+}
 
 type Emit = (snapshot: TunnelSnapshot) => void;
 
@@ -51,6 +57,10 @@ function mtuPlanFor(advertised: number): number[] {
     .sort((a, b) => b - a);
 }
 
+function relayPort(url: string): number {
+  return Number(new URL(url).port) || 443;
+}
+
 export class TunnelController {
   private snapshot: TunnelSnapshot = { ...EMPTY_TUNNEL };
   private session: Session | null = null;
@@ -60,6 +70,10 @@ export class TunnelController {
   private lastBytes = { rx: 0, tx: 0, at: 0 };
   private tick = 0;
   private egressFailStreak = 0;
+  private helperRelays = false;
+  // Set once the relay was what worked, so this run does not wait for the
+  // direct tunnel to fail again on every connect.
+  private preferRelay = false;
 
   constructor(
     private readonly api: ApiClient,
@@ -265,16 +279,28 @@ export class TunnelController {
     };
     this.update({ serverName: envelope.server.name, serverId });
 
-    if (this.vault.settings.killSwitch) {
+    // Resolved up front: later the kill switch or the tunnel owns DNS.
+    const relayIp = this.helperRelays ? await resolveHost(this.api.baseUrl) : null;
+    const arm = async (relayed: boolean): Promise<boolean> => {
       try {
-        await this.helper.armKillSwitch({ endpoint_ip: endpointIp, endpoint_port: port, tunnel_name: TUNNEL_NAME });
+        await this.helper.armKillSwitch({
+          endpoint_ip: relayed && relayIp ? relayIp : endpointIp,
+          endpoint_port: port,
+          tunnel_name: TUNNEL_NAME,
+          relay_port: relayed ? relayPort(this.api.baseUrl) : undefined,
+        });
         this.update({ killSwitchArmed: true });
+        return true;
       } catch (error) {
         this.update({ killSwitchArmed: false });
         await this.revokeSession();
         this.fail('kill_switch_failed', describe(error, 'The kill switch could not be enabled, so the connection was stopped.'));
-        return;
+        return false;
       }
+    };
+    let relayed = relayIp !== null && this.preferRelay;
+    if (this.vault.settings.killSwitch) {
+      if (!(await arm(relayed))) return;
     } else if (this.snapshot.killSwitchArmed) {
       await this.disarmKillSwitch();
     }
@@ -283,11 +309,38 @@ export class TunnelController {
     // advertise an MTU its path does not really carry: the handshake still
     // works, then every larger packet vanishes. Try the advertised value first
     // and fall back step by step before declaring failure.
-    const mtuPlan = mtuPlanFor(envelope.config.mtu);
+    const plan = (viaRelay: boolean): Attempt[] =>
+      mtuPlanFor(envelope.config.mtu).map((mtu) => ({ mtu, relayed: viaRelay }));
+    const attempts = plan(relayed);
+    // Some networks pass the handshake and drop everything after it, or drop
+    // WireGuard altogether. Lowering the MTU cannot help there; HTTPS does.
+    const useRelayNext = () => {
+      attempts.length = 0;
+      attempts.push(...plan(true));
+    };
     let handshake: { rx: number; tx: number; handshakeAt: number } | null = null;
     let egress: { ip: string; url: string } | null = null;
 
-    for (const mtu of mtuPlan) {
+    for (let attempt = attempts.shift(); attempt; attempt = attempts.shift()) {
+      const { mtu } = attempt;
+      const canRelay = relayIp !== null && !attempt.relayed;
+      let relay: RelayTarget | undefined;
+      if (attempt.relayed && relayIp) {
+        if (!relayed && this.vault.settings.killSwitch) {
+          // The loaded rules only let the direct tunnel out.
+          await this.disarmKillSwitch();
+        }
+        try {
+          const access = await this.api.relayAccess(this.vault.device?.id ?? device.id);
+          relay = { url: access.url, ip: relayIp, access_token: access.accessToken, device_token: access.deviceToken };
+        } catch (error) {
+          await this.abortAttempt(keepArmedOnFailure);
+          this.handleFailure(error);
+          return;
+        }
+        if (!relayed && this.vault.settings.killSwitch && !(await arm(true))) return;
+        relayed = true;
+      }
       let configText: string;
       try {
         configText = renderConfig(
@@ -312,8 +365,9 @@ export class TunnelController {
 
       this.update({ status: 'starting' });
       try {
-        await this.helper.installTunnel(TUNNEL_NAME, configText);
+        await this.helper.installTunnel(TUNNEL_NAME, configText, relay);
       } catch (error) {
+        this.preferRelay = false;
         await this.abortAttempt(keepArmedOnFailure);
         this.fail(codeFor(error), describe(error, 'The WireGuard tunnel could not be started.'));
         return;
@@ -321,7 +375,13 @@ export class TunnelController {
 
       this.update({ status: 'handshake_wait' });
       handshake = await this.waitForHandshake();
+      if (!handshake && canRelay && this.snapshot.status === 'handshake_wait') {
+        await this.teardownTunnel();
+        useRelayNext();
+        continue;
+      }
       if (!handshake) {
+        this.preferRelay = false;
         await this.abortAttempt(keepArmedOnFailure);
         this.fail('handshake_timeout', 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
         return;
@@ -330,11 +390,14 @@ export class TunnelController {
       // One retry: a freshly installed tunnel drops the first packets while
       // Windows finishes binding routes, which is not a real MTU problem.
       egress = await fetchEgressIp(envelope.convergence_urls);
-      if (!egress) egress = await fetchEgressIp(envelope.convergence_urls);
+      const blocked = !egress && canRelay && (await this.nothingReceivedSince(handshake.rx));
+      if (!egress && !blocked) egress = await fetchEgressIp(envelope.convergence_urls);
       if (egress) break;
       // Data does not cross the tunnel at this MTU; drop it before retrying.
       await this.teardownTunnel();
+      if (blocked || (canRelay && attempts.length === 0)) useRelayNext();
     }
+    this.preferRelay = relayed && egress !== null;
 
     if (!egress || !handshake) {
       await this.abortAttempt(keepArmedOnFailure);
@@ -407,13 +470,14 @@ export class TunnelController {
   private async assertHelperReady(mayInstall: boolean): Promise<void> {
     try {
       const pong = await this.pingOrInstall(mayInstall ? this.installHelper : undefined);
+      this.helperRelays = pong.relay === true;
       this.update({ simulated: pong.dev === true });
     } catch (error) {
       throw new HelperError(codeFor(error), describe(error, 'The Aegis VPN Helper service is not available.'));
     }
   }
 
-  private async pingOrInstall(install?: () => Promise<void>): ReturnType<HelperClient['ping']> {
+  private async pingOrInstall(install?: () => Promise<void>): Promise<HelperPong> {
     try {
       const pong = await this.helper.ping();
       if (!install || pong.dev || pong.version >= HELPER_VERSION) return pong;
@@ -462,6 +526,20 @@ export class TunnelController {
       await delay(1000);
     }
     return null;
+  }
+
+  /**
+   * True when not a single packet came back after the handshake. A DNS answer
+   * is small enough for any MTU, so silence means the data is being dropped.
+   */
+  private async nothingReceivedSince(rx: number): Promise<boolean> {
+    try {
+      const status = await this.helper.tunnelStatus(TUNNEL_NAME);
+      const peer = status.peers?.[0];
+      return peer !== undefined && peer.rx_bytes <= rx;
+    } catch {
+      return false;
+    }
   }
 
   private startMonitor(): void {

@@ -197,6 +197,27 @@ func (s *Service) Disconnect(ctx context.Context, userID, deviceID, sessionID, d
 	return nil
 }
 
+// RelayTarget returns the WireGuard address of the gateway the device has a live
+// session on, so a relay can only ever reach that one endpoint.
+func (s *Service) RelayTarget(ctx context.Context, userID, deviceID, deviceToken string) (string, error) {
+	device, err := s.authorizeDevice(ctx, userID, deviceID, deviceToken)
+	if err != nil {
+		return "", err
+	}
+	peer, err := s.store.ActivePeerForDevice(ctx, userID, device.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return "", notFound("no active session")
+		}
+		return "", err
+	}
+	srv, err := s.store.ServerByID(ctx, peer.ServerID)
+	if err != nil {
+		return "", err
+	}
+	return endpointString(srv), nil
+}
+
 // ActiveConfig rebuilds the tunnel envelope for the device's live session.
 func (s *Service) ActiveConfig(ctx context.Context, userID, deviceID, deviceToken string) (ConnectResult, error) {
 	device, err := s.authorizeDevice(ctx, userID, deviceID, deviceToken)

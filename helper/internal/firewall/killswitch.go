@@ -49,6 +49,8 @@ type ArmParams struct {
 	EndpointPort int    `json:"endpoint_port"`
 	TunnelName   string `json:"tunnel_name"`
 	AllowControl string `json:"allow_control,omitempty"`
+	// RelayPort is the TCP port of the HTTPS relay on EndpointIP, 0 without one.
+	RelayPort int `json:"relay_port,omitempty"`
 }
 
 type Keeper struct {

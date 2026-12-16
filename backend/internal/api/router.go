@@ -11,12 +11,14 @@ import (
 	"github.com/aegisvpn/backend/internal/httpx"
 	"github.com/aegisvpn/backend/internal/model"
 	"github.com/aegisvpn/backend/internal/ratelimit"
+	"github.com/aegisvpn/backend/internal/relay"
 )
 
 type Server struct {
 	svc      *app.Service
 	mux      *http.ServeMux
 	limiters map[string]*ratelimit.Limiter
+	relays   *relay.Hub
 }
 
 type limits struct {
@@ -38,6 +40,7 @@ func NewServer(svc *app.Service) *Server {
 	s := &Server{
 		svc:      svc,
 		mux:      http.NewServeMux(),
+		relays:   relay.NewHub(),
 		limiters: make(map[string]*ratelimit.Limiter, len(routeLimits)),
 	}
 	for name, l := range routeLimits {
@@ -78,6 +81,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/vpn/connect", s.rl("vpn", s.authed(s.handleConnect)))
 	m.HandleFunc("POST /api/v1/vpn/disconnect", s.rl("vpn", s.authed(s.handleDisconnect)))
 	m.HandleFunc("GET /api/v1/vpn/config/{device_id}", s.rl("vpn", s.authed(s.handleConfig)))
+	m.HandleFunc("GET /api/v1/vpn/relay/{device_id}", s.rl("vpn", s.authed(s.handleRelay)))
 
 	m.HandleFunc("POST /api/v1/admin/servers", s.rl("admin", s.authed(s.handleAdminRegisterServer)))
 	m.HandleFunc("POST /api/v1/admin/servers/{id}/status", s.rl("admin", s.authed(s.handleAdminServerStatus)))

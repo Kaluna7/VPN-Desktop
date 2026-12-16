@@ -334,6 +334,28 @@ func TestControlPlaneEndToEnd(t *testing.T) {
 		t.Fatalf("config address changed: %v", got)
 	}
 
+	// The relay needs the device credential and only answers its own protocol.
+	relayPath := "/api/v1/vpn/relay/" + deviceID
+	if got := h.do("GET", relayPath, access, nil, nil); got.status != http.StatusUnauthorized {
+		t.Fatalf("relay without device token: %d", got.status)
+	}
+	if got := h.do("GET", relayPath, access, nil, map[string]string{"X-Device-Token": deviceToken}); got.status != http.StatusUpgradeRequired {
+		t.Fatalf("relay without upgrade: %d %v", got.status, got.body)
+	}
+	upgrade, _ := http.NewRequest("GET", h.server.URL+relayPath, nil)
+	upgrade.Header.Set("Authorization", "Bearer "+access)
+	upgrade.Header.Set("X-Device-Token", deviceToken)
+	upgrade.Header.Set("Connection", "Upgrade")
+	upgrade.Header.Set("Upgrade", "aegis-wireguard")
+	upgraded, err := http.DefaultClient.Do(upgrade)
+	if err != nil {
+		t.Fatalf("relay upgrade: %v", err)
+	}
+	upgraded.Body.Close()
+	if upgraded.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("relay upgrade: %d", upgraded.StatusCode)
+	}
+
 	// 5. Another user cannot touch this device or its config.
 	other := h.do("POST", "/api/v1/auth/register", "", map[string]string{
 		"email": "budi@example.com", "password": "another long password", "display_name": "Budi",

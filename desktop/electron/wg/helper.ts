@@ -25,6 +25,23 @@ export interface KillSwitchArmParams {
   endpoint_ip: string;
   endpoint_port: number;
   tunnel_name: string;
+  /** TCP port of the HTTPS relay on endpoint_ip, when the tunnel uses one. */
+  relay_port?: number;
+}
+
+/** The HTTPS relay a tunnel runs through; the helper connects to it itself. */
+export interface RelayTarget {
+  url: string;
+  ip: string;
+  access_token: string;
+  device_token: string;
+}
+
+export interface HelperPong {
+  version: number;
+  armed: boolean;
+  dev?: boolean;
+  relay?: boolean;
 }
 
 export class HelperError extends Error {
@@ -115,12 +132,12 @@ export class HelperClient {
     });
   }
 
-  async ping(): Promise<{ version: number; armed: boolean; dev?: boolean }> {
-    return this.call<{ version: number; armed: boolean; dev?: boolean }>('ping');
+  async ping(): Promise<HelperPong> {
+    return this.call<HelperPong>('ping');
   }
 
-  async installTunnel(name: string, config: string): Promise<void> {
-    await this.call<{ installed: boolean }>('tunnel.install', { name, config });
+  async installTunnel(name: string, config: string, relay?: RelayTarget): Promise<void> {
+    await this.call<{ installed: boolean }>('tunnel.install', { name, config, relay });
   }
 
   async removeTunnel(name: string): Promise<void> {

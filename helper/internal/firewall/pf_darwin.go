@@ -63,6 +63,9 @@ func (k *PFKeeper) Arm(ctx context.Context, p ArmParams) error {
 	if p.EndpointPort < 1 || p.EndpointPort > 65535 {
 		return errors.New("endpoint_port out of range")
 	}
+	if p.RelayPort < 0 || p.RelayPort > 65535 {
+		return errors.New("relay_port out of range")
+	}
 	if !tunnelNamePattern.MatchString(p.TunnelName) {
 		return errors.New("tunnel name must be lowercase letters, digits and dashes")
 	}
@@ -122,7 +125,7 @@ func (k *PFKeeper) followInterface(p ArmParams, cancel chan struct{}) {
 			return
 		}
 		ctx, cancelCtx := context.WithTimeout(context.Background(), 15*time.Second)
-		err := k.applyRules(ctx, iface, p.EndpointIP, p.EndpointPort)
+		err := k.applyRules(ctx, iface, p)
 		cancelCtx()
 		k.mu.Unlock()
 		if err != nil {
@@ -137,8 +140,8 @@ func (k *PFKeeper) followInterface(p ArmParams, cancel chan struct{}) {
 	}
 }
 
-func (k *PFKeeper) applyRules(ctx context.Context, iface, endpointIP string, endpointPort int) error {
-	rules, err := PFRules(iface, endpointIP, endpointPort)
+func (k *PFKeeper) applyRules(ctx context.Context, iface string, p ArmParams) error {
+	rules, err := PFRules(iface, p.EndpointIP, p.EndpointPort, p.RelayPort)
 	if err != nil {
 		return err
 	}

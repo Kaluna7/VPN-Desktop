@@ -14,8 +14,9 @@ var interfacePattern = regexp.MustCompile(`^utun[0-9]{1,3}$`)
 
 // PFRules renders the pf ruleset of the macOS kill switch. It mirrors the
 // Windows one: loopback, DHCP, the gateway endpoint and the tunnel interface
-// are allowed out, everything else is dropped.
-func PFRules(iface, endpointIP string, endpointPort int) (string, error) {
+// are allowed out, everything else is dropped. With a relay its TCP connection
+// is allowed too.
+func PFRules(iface, endpointIP string, endpointPort, relayPort int) (string, error) {
 	if !interfacePattern.MatchString(iface) {
 		return "", errors.New("tunnel interface must be a utun device")
 	}
@@ -26,6 +27,9 @@ func PFRules(iface, endpointIP string, endpointPort int) (string, error) {
 	if endpointPort < 1 || endpointPort > 65535 {
 		return "", errors.New("endpoint_port out of range")
 	}
+	if relayPort < 0 || relayPort > 65535 {
+		return "", errors.New("relay_port out of range")
+	}
 	lines := []string{
 		"# Aegis VPN kill switch. Generated, do not edit.",
 		"set skip on lo0",
@@ -34,8 +38,15 @@ func PFRules(iface, endpointIP string, endpointPort int) (string, error) {
 		fmt.Sprintf("pass in quick on %s all", iface),
 		fmt.Sprintf("pass out quick proto udp from any to %s port %d", ip.String(), endpointPort),
 		"pass out quick proto udp from any port 68 to any port 67",
-		"block drop out all",
-		"block drop in all",
 	}
+	if relayPort > 0 {
+		// The relay connects before these rules load. pf would refuse a
+		// connection whose start it never saw, hence no state in both directions.
+		lines = append(lines,
+			fmt.Sprintf("pass out quick proto tcp from any to %s port %d no state", ip.String(), relayPort),
+			fmt.Sprintf("pass in quick proto tcp from %s port %d to any no state", ip.String(), relayPort),
+		)
+	}
+	lines = append(lines, "block drop out all", "block drop in all")
 	return strings.Join(lines, "\n") + "\n", nil
 }

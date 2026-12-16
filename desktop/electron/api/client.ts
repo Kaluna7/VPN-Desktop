@@ -240,6 +240,20 @@ export class ApiClient {
     await this.sendWithDevice('POST', '/vpn/disconnect', { device_id: deviceId, session_id: sessionId });
   }
 
+  /** Where the HTTPS relay for this device is and the credentials to open it. */
+  async relayAccess(deviceId: string): Promise<{ url: string; accessToken: string; deviceToken: string }> {
+    const current = this.vault.tokens;
+    if (current && current.expiresAt - Date.now() < 30_000) await this.refreshTokens();
+    const tokens = this.vault.tokens;
+    const device = this.vault.device;
+    if (!tokens || !device) throw new ApiError('unauthorized', 'Sign in to continue.', 401);
+    return {
+      url: `${this.baseUrl}/vpn/relay/${encodeURIComponent(deviceId)}`,
+      accessToken: tokens.accessToken,
+      deviceToken: device.token,
+    };
+  }
+
   async vpnConfig(deviceId: string): Promise<ConnectResponse> {
     const json = await this.sendWithDevice('GET', `/vpn/config/${encodeURIComponent(deviceId)}`, undefined);
     return json as ConnectResponse;

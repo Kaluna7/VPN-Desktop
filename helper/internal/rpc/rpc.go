@@ -11,13 +11,14 @@ import (
 	"log"
 
 	"github.com/aegisvpn/helper/internal/firewall"
+	"github.com/aegisvpn/helper/internal/relay"
 	"github.com/aegisvpn/helper/internal/wireguard"
 )
 
 // Version is reported by ping. Raise it when the desktop needs a newer helper:
 // on macOS the app then replaces the installed one. Keep HELPER_VERSION in
 // desktop/electron/tunnel/controller.ts and the smoke test equal to it.
-const Version = 3
+const Version = 4
 
 type Request struct {
 	ID     string          `json:"id"`
@@ -41,6 +42,12 @@ type Tunnels interface {
 	Status(ctx context.Context, name string) (wireguard.Status, error)
 }
 
+// RelayTunnels is implemented where a tunnel can also run through the HTTPS
+// relay; ping tells the desktop whether that is the case.
+type RelayTunnels interface {
+	InstallRelay(ctx context.Context, name, cfg string, target relay.Target) error
+}
+
 // Firewall is the kill switch surface the RPC layer drives.
 type Firewall interface {
 	Arm(ctx context.Context, p firewall.ArmParams) error
@@ -61,6 +68,8 @@ type Handler struct {
 type installParams struct {
 	Name   string `json:"name"`
 	Config string `json:"config"`
+	// Relay carries the tunnel over HTTPS when set.
+	Relay *relay.Target `json:"relay,omitempty"`
 }
 
 type nameParams struct {
@@ -89,14 +98,15 @@ func (h *Handler) Handle(ctx context.Context, req Request) Response {
 func (h *Handler) dispatch(ctx context.Context, req Request) (any, error) {
 	switch req.Op {
 	case "ping":
-		return map[string]any{"version": Version, "armed": h.Firewall.Armed(), "dev": h.Dev}, nil
+		_, relays := h.Tunnels.(RelayTunnels)
+		return map[string]any{"version": Version, "armed": h.Firewall.Armed(), "dev": h.Dev, "relay": relays}, nil
 
 	case "tunnel.install":
 		var p installParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, errors.New("invalid params")
 		}
-		if err := h.Tunnels.Install(ctx, p.Name, p.Config); err != nil {
+		if err := h.install(ctx, p); err != nil {
 			log.Printf("tunnel.install %q failed: %v", p.Name, err)
 			return nil, err
 		}
@@ -143,4 +153,15 @@ func (h *Handler) dispatch(ctx context.Context, req Request) (any, error) {
 	default:
 		return nil, fmt.Errorf("unknown operation %q", req.Op)
 	}
+}
+
+func (h *Handler) install(ctx context.Context, p installParams) error {
+	if p.Relay == nil {
+		return h.Tunnels.Install(ctx, p.Name, p.Config)
+	}
+	relays, ok := h.Tunnels.(RelayTunnels)
+	if !ok {
+		return errors.New("this helper has no relay support")
+	}
+	return relays.InstallRelay(ctx, p.Name, p.Config, *p.Relay)
 }
