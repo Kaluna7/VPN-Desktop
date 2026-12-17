@@ -51,6 +51,11 @@ type ArmParams struct {
 	AllowControl string `json:"allow_control,omitempty"`
 	// RelayPort is the TCP port of the HTTPS relay on EndpointIP, 0 without one.
 	RelayPort int `json:"relay_port,omitempty"`
+	// ControlIP and ControlPort let the app reach its own control plane over
+	// HTTPS while armed (macOS): a reconnect needs a fresh token and session,
+	// and access tokens last minutes. Empty means not allowed.
+	ControlIP   string `json:"control_ip,omitempty"`
+	ControlPort int    `json:"control_port,omitempty"`
 }
 
 type Keeper struct {

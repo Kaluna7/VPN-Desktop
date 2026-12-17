@@ -532,6 +532,12 @@ func (m *Manager) Status(ctx context.Context, name string) (wireguard.Status, er
 		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
 	}
 	reply, err := uapi(filepath.Join(nameDir, st.Iface+".sock"), "get=1\n\n")
+	if errors.Is(err, errIncomplete) {
+		// The daemon is alive but answered slowly or in part. Reporting that as
+		// "no peer" made the app tear down a working tunnel; it retries instead.
+		log.Printf("tunnel %s: status read incomplete, will retry: %v", name, err)
+		return wireguard.Status{}, err
+	}
 	if err != nil {
 		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
 	}
@@ -593,7 +599,12 @@ func stopProcess(pid int) error {
 	return nil
 }
 
-// uapi talks to wireguard-go's userspace configuration socket.
+// errIncomplete is a reply that stopped before its end: the socket is there,
+// but this one answer cannot be trusted.
+var errIncomplete = errors.New("incomplete reply from wireguard-go")
+
+// uapi talks to wireguard-go's userspace configuration socket. A reply counts
+// only when it is complete: it ends with a blank line after its errno.
 func uapi(sock, request string) (string, error) {
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
@@ -621,8 +632,14 @@ func uapi(sock, request string) (string, error) {
 			}
 		}
 		if err != nil {
-			break
+			if strings.HasSuffix(sb.String(), "\n\n") {
+				break
+			}
+			return "", fmt.Errorf("%w: %v", errIncomplete, err)
 		}
+	}
+	if !strings.Contains(sb.String(), "errno=") {
+		return "", errIncomplete
 	}
 	return sb.String(), nil
 }

@@ -11,7 +11,7 @@ import { fetchEgressIp, resolveHost, resolveHostname, resolvesPublicName, pingHo
 
 const TUNNEL_NAME = 'aegis';
 // The helper this app was built with; an older one is replaced where possible.
-const HELPER_VERSION = 5;
+const HELPER_VERSION = 6;
 // A gateway that is itself tunnelled outward loses room to the outer
 // encapsulation, and how much depends on its own uplink. The handshake only
 // exchanges tiny packets, so a bad MTU shows up later as "connected but no
@@ -118,6 +118,10 @@ export class TunnelController {
   private lastBytes = { rx: 0, tx: 0, at: 0 };
   private tick = 0;
   private egressFailStreak = 0;
+  private peerMissingStreak = 0;
+  // Addresses resolved while DNS still worked. A reconnect runs with the kill
+  // switch armed, which blocks DNS outside the tunnel, so it reuses these.
+  private knownHosts = new Map<string, string>();
   private lastEgressRx = 0;
   /** Exposed for tests; see DIRECT_DATA_TIMEOUT_MS. */
   directDataTimeoutMs = DIRECT_DATA_TIMEOUT_MS;
@@ -327,7 +331,10 @@ export class TunnelController {
     // otherwise the API relays.
     const relayBase = gatewayRelay(envelope.server.relay_url);
     const relayHost = relayBase ?? this.api.baseUrl;
-    const relayIp = this.helperRelays && !imported ? await resolveHost(relayHost) : null;
+    const relayIp = this.helperRelays && !imported ? await this.resolveKnown(relayHost) : null;
+    // The app must reach its control plane while armed: a reconnect needs a
+    // fresh access token (they last minutes) and a session.
+    const controlIp = !imported && this.vault.settings.killSwitch ? await this.resolveKnown(this.api.baseUrl) : null;
     const arm = async (relayed: boolean): Promise<boolean> => {
       try {
         await this.helper.armKillSwitch({
@@ -335,6 +342,7 @@ export class TunnelController {
           endpoint_port: port,
           tunnel_name: TUNNEL_NAME,
           relay_port: relayed ? relayPort(relayHost) : undefined,
+          ...(controlIp ? { control_ip: controlIp, control_port: relayPort(this.api.baseUrl) } : {}),
         });
         this.update({ killSwitchArmed: true });
         return true;
@@ -468,13 +476,17 @@ export class TunnelController {
       // One retry: a freshly installed tunnel drops the first packets while
       // Windows finishes binding routes, which is not a real MTU problem.
       egress = await fetchEgressIp(envelope.convergence_urls);
-      const blocked = !egress && canRelay && (await this.nothingReceivedSince(handshake.rx));
+      // Where the relay is available, a direct tunnel whose data does not get
+      // through goes to the relay at once: some networks let a few packets
+      // pass before they drop the rest, which looks like an MTU problem but is
+      // not. The relay tries the smaller MTUs itself.
+      const blocked = !egress && canRelay;
       if (!egress && !blocked) egress = await fetchEgressIp(envelope.convergence_urls);
       if (egress) break;
       // Data does not cross the tunnel at this MTU; drop it before retrying.
       await this.teardownTunnel(
         blocked
-          ? `handshake OK but nothing came back from ${endpointIp} at MTU ${mtu}; trying the HTTPS relay`
+          ? `handshake OK but data did not get through ${endpointIp} at MTU ${mtu}; trying the HTTPS relay`
           : `no IP echo answered through ${endpointIp} at MTU ${mtu}`,
       );
       if (blocked || (canRelay && attempts.length === 0)) useRelayNext();
@@ -495,6 +507,7 @@ export class TunnelController {
     const latency = await pingHost(endpointIp);
     this.egressFailStreak = 0;
     this.lastEgressRx = 0;
+    this.peerMissingStreak = 0;
     this.lastBytes = { rx: handshake.rx, tx: handshake.tx, at: Date.now() };
     this.update({
       status: 'connected',
@@ -655,26 +668,28 @@ export class TunnelController {
     return { egress: null, received: rx > rxAtHandshake, rx };
   }
 
+  /** Resolves a URL's host, falling back to what it resolved to before. */
+  private async resolveKnown(url: string | undefined): Promise<string | null> {
+    let host: string;
+    try {
+      host = new URL(url ?? '').hostname;
+    } catch {
+      return null;
+    }
+    const ip = await resolveHost(url as string).catch(() => null);
+    if (ip) {
+      this.knownHosts.set(host, ip);
+      return ip;
+    }
+    return this.knownHosts.get(host) ?? null;
+  }
+
   private async currentRx(fallback: number): Promise<number> {
     try {
       const status = await this.helper.tunnelStatus(TUNNEL_NAME);
       return status.peers?.[0]?.rx_bytes ?? fallback;
     } catch {
       return fallback;
-    }
-  }
-
-  /**
-   * True when not a single packet came back after the handshake. A DNS answer
-   * is small enough for any MTU, so silence means the data is being dropped.
-   */
-  private async nothingReceivedSince(rx: number): Promise<boolean> {
-    try {
-      const status = await this.helper.tunnelStatus(TUNNEL_NAME);
-      const peer = status.peers?.[0];
-      return peer !== undefined && peer.rx_bytes <= rx;
-    } catch {
-      return false;
     }
   }
 
@@ -711,9 +726,12 @@ export class TunnelController {
     }
     const peer = status.peers?.[0];
     if (!peer) {
-      this.tunnelLost('peer_missing', 'The tunnel has no active peer.');
+      // Once can be a status read caught mid-change; twice in a row is real.
+      this.peerMissingStreak++;
+      if (this.peerMissingStreak >= 2) this.tunnelLost('peer_missing', 'The tunnel has no active peer.');
       return;
     }
+    this.peerMissingStreak = 0;
     const now = Date.now();
     const elapsed = Math.max(1, now - this.lastBytes.at) / 1000;
     const rxDelta = Math.max(0, peer.rx_bytes - this.lastBytes.rx);

@@ -69,6 +69,11 @@ func (k *PFKeeper) Arm(ctx context.Context, p ArmParams) error {
 	if !tunnelNamePattern.MatchString(p.TunnelName) {
 		return errors.New("tunnel name must be lowercase letters, digits and dashes")
 	}
+	// Refuse bad values now: the rules are only rendered once the tunnel
+	// interface exists, where an error would leave the switch half armed.
+	if _, err := PFRules("utun0", p.EndpointIP, p.EndpointPort, p.RelayPort, p.ControlIP, p.ControlPort); err != nil {
+		return err
+	}
 	if !k.Armed() {
 		enabled, err := k.pfEnabled(ctx)
 		if err != nil {
@@ -141,7 +146,7 @@ func (k *PFKeeper) followInterface(p ArmParams, cancel chan struct{}) {
 }
 
 func (k *PFKeeper) applyRules(ctx context.Context, iface string, p ArmParams) error {
-	rules, err := PFRules(iface, p.EndpointIP, p.EndpointPort, p.RelayPort)
+	rules, err := PFRules(iface, p.EndpointIP, p.EndpointPort, p.RelayPort, p.ControlIP, p.ControlPort)
 	if err != nil {
 		return err
 	}

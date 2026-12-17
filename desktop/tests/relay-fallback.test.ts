@@ -31,7 +31,10 @@ function setup(options: { relay?: boolean; rx?: number[]; gatewayRelay?: string 
       peers: [{ latest_handshake: Math.floor(Date.now() / 1000), rx_bytes: rx.length > 1 ? rx.shift() : rx[0], tx_bytes: 1 }],
     }),
     removeTunnel: async () => void log.push('remove'),
-    armKillSwitch: async (p: KillSwitchArmParams) => void log.push(`arm ${p.endpoint_ip} ${p.relay_port ?? 'udp'}`),
+    armKillSwitch: async (p: KillSwitchArmParams) => {
+      log.push(`arm ${p.endpoint_ip} ${p.relay_port ?? 'udp'}`);
+      if (p.control_ip) log.push(`control ${p.control_ip}:${p.control_port}`);
+    },
     disarmKillSwitch: async () => void log.push('disarm'),
   };
   const api = {
@@ -76,7 +79,7 @@ describe('HTTPS relay fallback', () => {
     const t = setup();
     const state = await t.controller.connect('sg');
     expect(state.status).toBe('connected');
-    expect(t.log).toEqual([
+    expect(t.log.filter((line) => !line.startsWith('control'))).toEqual([
       'arm 203.0.113.1 udp',
       'install direct 1280',
       'remove',
@@ -106,11 +109,14 @@ describe('HTTPS relay fallback', () => {
     expect(t.relays[1]).toMatchObject({ url: 'https://relay.my.example/relay/d', ip: '203.0.113.50' });
   });
 
-  it('keeps trying smaller MTUs first when replies do arrive', async () => {
+  it('goes to the relay even when a few replies got through', async () => {
+    // Some networks pass a few packets before they drop the rest. That looks
+    // like an MTU problem but is not, and walking the MTU ladder first only
+    // made the user wait.
     fetchEgressIp.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValue(OK);
     const t = setup({ rx: [92, 400] });
     await t.controller.connect('sg');
-    expect(t.log.filter((line) => line.startsWith('install'))).toEqual(['install direct 1280', 'install direct 1220']);
+    expect(t.log.filter((line) => line.startsWith('install'))).toEqual(['install direct 1280', 'install relay 1280']);
   });
 
   it('never uses the relay with a helper that has none', async () => {
@@ -132,5 +138,14 @@ describe('HTTPS relay fallback', () => {
       'install relay 1220',
       'install relay 1160',
     ]);
+  });
+
+  it('keeps the control plane reachable while the kill switch is armed', async () => {
+    // A reconnect needs a fresh token and session; without this the armed
+    // switch blocked the API and every reconnect failed.
+    fetchEgressIp.mockResolvedValue(OK);
+    const t = setup();
+    await t.controller.connect('sg');
+    expect(t.log).toContain('control 203.0.113.9:443');
   });
 });

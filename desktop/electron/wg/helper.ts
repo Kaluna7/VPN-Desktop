@@ -27,6 +27,9 @@ export interface KillSwitchArmParams {
   tunnel_name: string;
   /** TCP port of the HTTPS relay on endpoint_ip, when the tunnel uses one. */
   relay_port?: number;
+  /** The control plane, reachable over HTTPS while armed (macOS helper 6+). */
+  control_ip?: string;
+  control_port?: number;
 }
 
 /** The HTTPS relay a tunnel runs through; the helper connects to it itself. */

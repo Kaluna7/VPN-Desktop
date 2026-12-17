@@ -34,7 +34,7 @@ def wait_for(what, check, seconds=25):
 
 def answers():
     try:
-        return call("ping")["version"] >= 5
+        return call("ping")["version"] >= 6
     except OSError:
         return False
 
