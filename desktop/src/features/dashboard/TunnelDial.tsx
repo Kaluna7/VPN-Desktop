@@ -115,14 +115,14 @@ export function TunnelDial({ snapshot, locationLabel, busy, onConnect, onDisconn
       >
         {connected ? (
           <span
-            className="absolute inset-[8%] rounded-full animate-breathe blur-2xl"
+            className="absolute inset-[8%] rounded-full"
             style={{ background: 'radial-gradient(circle at 50% 50%, oklch(0.8 0.13 178 / 0.22), transparent 68%)' }}
             aria-hidden
           />
         ) : null}
         {!active && !failed ? (
           <span
-            className="absolute inset-[10%] rounded-full opacity-0 blur-2xl transition-opacity duration-500 group-hover:opacity-100"
+            className="absolute inset-[10%] rounded-full opacity-0 transition-opacity duration-500 group-hover:opacity-100"
             style={{ background: 'radial-gradient(circle at 50% 50%, oklch(0.72 0.12 250 / 0.16), transparent 68%)' }}
             aria-hidden
           />
@@ -176,7 +176,6 @@ export function TunnelDial({ snapshot, locationLabel, busy, onConnect, onDisconn
                 strokeWidth="10"
                 strokeLinecap="round"
                 strokeDasharray={`${segDeg(74)} ${segDeg(46)}`}
-                className="origin-center animate-ring-spin [animation-duration:12s]"
                 opacity={0.9}
               />
               <circle
@@ -188,7 +187,6 @@ export function TunnelDial({ snapshot, locationLabel, busy, onConnect, onDisconn
                 strokeWidth="10"
                 strokeLinecap="round"
                 strokeDasharray={`${segDeg(26)} ${segDeg(334)}`}
-                className="origin-center animate-sweep"
                 opacity={0.85}
               />
             </>
@@ -255,7 +253,7 @@ export function TunnelDial({ snapshot, locationLabel, busy, onConnect, onDisconn
                 {formatDuration(seconds)}
               </span>
               <span className="flex items-center gap-1.5 text-sm text-signal">
-                <span className="h-1.5 w-1.5 rounded-full bg-signal animate-glow" aria-hidden />
+                <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden />
                 Connected
               </span>
             </>

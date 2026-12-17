@@ -64,7 +64,7 @@ export function LocationPanel({
         </select>
 
         <span className="pointer-events-none absolute right-10 flex items-center gap-2 font-mono text-[13px] tabular text-ink-faint">
-          {inUse ? <span className="h-1.5 w-1.5 rounded-full bg-signal animate-glow" aria-hidden /> : null}
+          {inUse ? <span className="h-1.5 w-1.5 rounded-full bg-signal" aria-hidden /> : null}
           {formatPing(ping)}
         </span>
         <ChevronDown className="pointer-events-none absolute right-4 h-4 w-4 text-ink-faint" aria-hidden />

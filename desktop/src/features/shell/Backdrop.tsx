@@ -11,7 +11,12 @@ function toneOf(status: TunnelStatus): Tone {
   return BUSY.includes(status) ? 'busy' : 'idle';
 }
 
-/** The room the app sits in: three slow colour fields, an instrument grid and grain. */
+/**
+ * The room the app sits in: static colour fields and an instrument grid.
+ * Nothing here animates: viewport-sized layers that drift forever, under a
+ * blend-mode grain and blurred glass panels, made the compositor repaint the
+ * whole window every frame and kept the Mac's GPU and CPU busy.
+ */
 const TONE_GLOW: Record<Tone, string> = {
   idle: 'oklch(0.62 0.15 262 / 0.20)',
   busy: 'oklch(0.83 0.14 78 / 0.17)',
@@ -32,32 +37,31 @@ export function Backdrop() {
       <div className="absolute inset-0 bg-ground" />
 
       <div
-        className="absolute -left-[32%] -top-[28%] h-[78vh] w-[78vh] rounded-full animate-drift-a transition-[background] duration-700"
+        className="absolute -left-[32%] -top-[28%] h-[78vh] w-[78vh] rounded-full transition-[background] duration-700"
         style={{
           background: `radial-gradient(circle at 50% 50%, ${TONE_GLOW[tone]} 0%, transparent 68%)`,
         }}
       />
       <div
-        className="absolute -right-[38%] -bottom-[26%] h-[86vh] w-[86vh] rounded-full animate-drift-b"
+        className="absolute -right-[38%] -bottom-[26%] h-[86vh] w-[86vh] rounded-full"
         style={{
           background: 'radial-gradient(circle at 50% 50%, oklch(0.52 0.17 288 / 0.22) 0%, transparent 68%)',
         }}
       />
       <div
-        className="absolute -right-[18%] -top-[12%] h-[58vh] w-[58vh] rounded-full animate-drift-c"
+        className="absolute -right-[18%] -top-[12%] h-[58vh] w-[58vh] rounded-full"
         style={{
           background: 'radial-gradient(circle at 50% 50%, oklch(0.56 0.17 292 / 0.24) 0%, transparent 68%)',
         }}
       />
       <div
-        className="absolute -left-[16%] top-[42%] h-[44vh] w-[44vh] rounded-full animate-drift-c [animation-duration:38s]"
+        className="absolute -left-[16%] top-[42%] h-[44vh] w-[44vh] rounded-full"
         style={{
           background: 'radial-gradient(circle at 50% 50%, oklch(0.72 0.1 206 / 0.14) 0%, transparent 70%)',
         }}
       />
 
       <div className="absolute inset-0 bg-grid opacity-70" />
-      <div className="absolute inset-0 bg-grain opacity-[0.16]" />
 
       {/* Vignette keeps the edges quiet so panels read as lit from the centre. */}
       <div

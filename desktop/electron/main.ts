@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, powerMonitor, powerSaveBlocker, shell, type IpcMainInvokeEvent } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -16,6 +16,23 @@ const RENDERER_DIR = path.join(__dirname, '..', '..', 'dist');
 let mainWindow: BrowserWindow | null = null;
 let controller: TunnelController | null = null;
 let shuttingDown = false;
+let suspensionBlocker: number | null = null;
+
+/**
+ * Keeps macOS App Nap from freezing the main process while a tunnel is up.
+ * Napped, the monitor timers stalled, the helper saw no client for a minute and
+ * released the kill switch, and the late checks then read the tunnel as lost
+ * and reconnected it. Only "prevent-app-suspension": the display and the
+ * system may still sleep normally.
+ */
+function keepAwakeWhile(active: boolean): void {
+  if (active && suspensionBlocker === null) {
+    suspensionBlocker = powerSaveBlocker.start('prevent-app-suspension');
+  } else if (!active && suspensionBlocker !== null) {
+    powerSaveBlocker.stop(suspensionBlocker);
+    suspensionBlocker = null;
+  }
+}
 
 // Mirrors register.ts: only the top-level frame of our own window may call IPC.
 function isTrustedSender(event: IpcMainInvokeEvent): boolean {
@@ -90,6 +107,15 @@ function createWindow(): BrowserWindow {
   return window;
 }
 
+/** Creates the window and forgets it once closed, also when reopened from the Dock. */
+function openWindow(): BrowserWindow {
+  const window = createWindow();
+  window.on('closed', () => {
+    if (mainWindow === window) mainWindow = null;
+  });
+  return window;
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -126,10 +152,15 @@ Fix AEGIS_API_URL in the environment or in the client config file (.env next to 
       api,
       vault,
       helper,
-      (snapshot) => broadcast('vpn:state-changed', snapshot),
+      (snapshot) => {
+        keepAwakeWhile(snapshot.desired || snapshot.status === 'reconnecting');
+        broadcast('vpn:state-changed', snapshot);
+      },
       installHelper,
     );
     controller = tunnel;
+    powerMonitor.on('suspend', () => tunnel.handleSuspend());
+    powerMonitor.on('resume', () => tunnel.handleResume());
     const ctx: IpcContext = { api, vault, controller: tunnel, isTrustedSender, broadcast, pickConfig };
     const session = new SessionManager(ctx);
     registerIpc(ctx, session);
@@ -137,10 +168,7 @@ Fix AEGIS_API_URL in the environment or in the client config file (.env next to 
     // A previous run may have crashed with the kill switch armed.
     await controller.recoverOnStart();
 
-    mainWindow = createWindow();
-    mainWindow.on('closed', () => {
-      mainWindow = null;
-    });
+    mainWindow = openWindow();
 
     try {
       await session.restore();
@@ -149,7 +177,7 @@ Fix AEGIS_API_URL in the environment or in the client config file (.env next to 
     }
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) mainWindow = createWindow();
+      if (BrowserWindow.getAllWindows().length === 0) mainWindow = openWindow();
     });
   });
 

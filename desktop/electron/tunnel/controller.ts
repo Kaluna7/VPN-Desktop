@@ -29,6 +29,10 @@ const EGRESS_FAILS_BEFORE_LOST = 3;
 // back after the handshake before the attempt is reported as failed.
 const DIRECT_DATA_TIMEOUT_MS = 30_000;
 const MAX_RECONNECT = 5;
+// After the Mac wakes up, WireGuard needs a moment (Wi-Fi rejoins, then a new
+// handshake) before the old handshake time is meaningful again. Judging the
+// tunnel right away tore down connections that would have recovered alone.
+const RESUME_GRACE_MS = 45_000;
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 
 /** One way to bring the tunnel up: an MTU, directly or through the relay. */
@@ -129,6 +133,9 @@ export class TunnelController {
   // The relay that worked last in this run, so a connect through the same one
   // does not wait for the direct tunnel to fail again first.
   private preferRelay: string | null = null;
+  // Until this time the monitor does not count a stale handshake or a failed
+  // exit check against the tunnel; see RESUME_GRACE_MS.
+  private graceUntil = 0;
 
   constructor(
     private readonly api: ApiClient,
@@ -138,6 +145,35 @@ export class TunnelController {
     /** Installs the bundled helper; only given where the app can do that. */
     private readonly installHelper?: () => Promise<void>,
   ) {}
+
+  /** True while the user wants the tunnel up, including while it reconnects. */
+  isActive(): boolean {
+    return this.snapshot.desired || this.snapshot.status === 'reconnecting';
+  }
+
+  /** The machine is going to sleep: nothing can be judged until it wakes. */
+  handleSuspend(): void {
+    this.stopMonitor();
+  }
+
+  /**
+   * The machine woke up. A connected tunnel gets a grace period to handshake
+   * again on its own instead of being declared lost by its old counters; a
+   * pending reconnect is retried now rather than on its old schedule.
+   */
+  handleResume(): void {
+    if (this.snapshot.status === 'connected' && this.session) {
+      this.graceUntil = Date.now() + RESUME_GRACE_MS;
+      this.egressFailStreak = 0;
+      this.peerMissingStreak = 0;
+      this.lastBytes = { ...this.lastBytes, at: Date.now() };
+      this.startMonitor();
+      return;
+    }
+    if (this.snapshot.status === 'reconnecting' && this.session && this.reconnectTimer) {
+      this.scheduleReconnect(this.session.serverId, 3_000);
+    }
+  }
 
   getState(): TunnelSnapshot {
     return { ...this.snapshot };
@@ -524,11 +560,16 @@ export class TunnelController {
     this.egressFailStreak = 0;
     this.lastEgressRx = 0;
     this.peerMissingStreak = 0;
+    this.graceUntil = 0;
     this.lastBytes = { rx: handshake.rx, tx: handshake.tx, at: Date.now() };
     this.update({
       status: 'connected',
       desired: true,
       error: null,
+      // A connection that came back is healthy again: later drops get the full
+      // number of reconnect attempts instead of sharing the old budget, which
+      // after a few Wi-Fi hiccups left the tunnel down for good.
+      attempt: 0,
       connectedAt: new Date().toISOString(),
       publicIp: egress.ip,
       latencyMs: latency,
@@ -759,7 +800,8 @@ export class TunnelController {
       lastHandshakeAt: peer.latest_handshake > 0 ? new Date(peer.latest_handshake * 1000).toISOString() : this.snapshot.lastHandshakeAt,
     });
 
-    if (peer.latest_handshake > 0 && now - peer.latest_handshake * 1000 > HANDSHAKE_STALE_MS) {
+    const inGrace = now < this.graceUntil;
+    if (!inGrace && peer.latest_handshake > 0 && now - peer.latest_handshake * 1000 > HANDSHAKE_STALE_MS) {
       this.tunnelLost('handshake_stale', 'The server stopped answering handshakes.');
       return;
     }
@@ -778,7 +820,7 @@ export class TunnelController {
           return;
         }
       } else if (!probe) {
-        if (!receiving) this.egressFailStreak++;
+        if (!receiving && !inGrace) this.egressFailStreak++;
         if (this.egressFailStreak >= EGRESS_FAILS_BEFORE_LOST) {
           this.tunnelLost('egress_changed', 'Nothing came back through the tunnel and the exit address could not be verified for 30 seconds.');
           return;
@@ -813,9 +855,9 @@ export class TunnelController {
     this.scheduleReconnect(session.serverId);
   }
 
-  private scheduleReconnect(serverId: string): void {
+  private scheduleReconnect(serverId: string, delayMs?: number): void {
     this.cancelReconnect();
-    const backoff = BACKOFF_MS[Math.min(this.snapshot.attempt - 1, BACKOFF_MS.length - 1)];
+    const backoff = delayMs ?? BACKOFF_MS[Math.min(this.snapshot.attempt - 1, BACKOFF_MS.length - 1)];
     this.reconnectTimer = setTimeout(() => {
       void this.enqueue(async () => {
         if (this.snapshot.status !== 'reconnecting') return;

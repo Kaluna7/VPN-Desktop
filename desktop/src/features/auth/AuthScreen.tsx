@@ -62,7 +62,7 @@ export function AuthScreen() {
     <div className="grid h-full grid-cols-1 lg:grid-cols-[1.05fr_1fr]">
       <section className="relative hidden flex-col justify-between overflow-hidden p-12 lg:flex">
         <div
-          className="pointer-events-none absolute -right-56 -top-40 h-[720px] w-[720px] rounded-full animate-drift-c"
+          className="pointer-events-none absolute -right-56 -top-40 h-[720px] w-[720px] rounded-full"
           style={{
             background: 'radial-gradient(circle at 50% 50%, oklch(0.8 0.13 178 / 0.14) 0%, transparent 66%)',
           }}
@@ -84,7 +84,7 @@ export function AuthScreen() {
             style={{ transformOrigin: '300px 300px', animation: 'spin 24s linear infinite' }}
           />
           <circle cx="300" cy="300" r="92" fill="none" stroke="var(--color-line)" strokeWidth="1.2" />
-          <circle cx="300" cy="300" r="14" fill="var(--color-signal)" opacity="0.8" className="animate-glow" />
+          <circle cx="300" cy="300" r="14" fill="var(--color-signal)" opacity="0.8" />
         </svg>
 
         <div className="relative flex items-center gap-2.5 text-signal">

@@ -29,7 +29,7 @@ export function AppShell({ view, onNavigate, children }: AppShellProps) {
 
   return (
     <div className="flex h-full flex-col lg:grid lg:grid-cols-[228px_1fr]">
-      <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line-soft/50 bg-ground/40 px-4 backdrop-blur-xl lg:hidden">
+      <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-line-soft/50 bg-ground/85 px-4 lg:hidden">
         <LogoMark size={22} className="text-signal" />
         <span className="font-display text-[17px] tracking-tight text-ink">Aegis</span>
         <button
@@ -44,7 +44,7 @@ export function AppShell({ view, onNavigate, children }: AppShellProps) {
 
       <main className="min-h-0 flex-1 overflow-y-auto lg:order-2 lg:h-full">{children}</main>
 
-      <aside className="mx-3 mb-3 flex shrink-0 flex-col overflow-hidden rounded-[20px] border border-line-soft/55 bg-surface/70 px-2 shadow-[0_20px_40px_-28px_oklch(0.05_0.02_252/0.95)] backdrop-blur-xl lg:order-1 lg:m-0 lg:h-full lg:rounded-none lg:border-0 lg:border-r lg:border-line-soft/50 lg:bg-surface/35 lg:px-3 lg:py-5 lg:shadow-none">
+      <aside className="mx-3 mb-3 flex shrink-0 flex-col overflow-hidden rounded-[20px] border border-line-soft/55 bg-surface/90 px-2 shadow-[0_20px_40px_-28px_oklch(0.05_0.02_252/0.95)] lg:order-1 lg:m-0 lg:h-full lg:rounded-none lg:border-0 lg:border-r lg:border-line-soft/50 lg:bg-surface/35 lg:px-3 lg:py-5 lg:shadow-none">
         <div className="hidden items-center gap-2.5 px-2 lg:flex">
           <LogoMark size={26} className="text-signal" />
           <span className="font-display text-[19px] tracking-tight text-ink">Aegis</span>
