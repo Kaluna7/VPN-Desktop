@@ -299,6 +299,21 @@ func RestoreArgs(flag, service, saved string) []string {
 	return append([]string{flag, service}, values...)
 }
 
+// SavedDNS is the value to put back later for a service whose DNS reads
+// before. A value that is the tunnel's own resolver was left behind by an
+// earlier tunnel; putting it back would keep the machine without name
+// resolution after the VPN is off, so it counts as nothing configured.
+func SavedDNS(before string, tunnelServers []string) string {
+	for _, value := range strings.Fields(before) {
+		for _, server := range tunnelServers {
+			if value == server {
+				return "Empty"
+			}
+		}
+	}
+	return before
+}
+
 // Route is where the kernel sends packets for an address.
 type Route struct {
 	Gateway   string

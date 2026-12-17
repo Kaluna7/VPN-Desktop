@@ -68,6 +68,32 @@ type tunnelState struct {
 
 func (m *Manager) statePath(name string) string { return filepath.Join(m.Dir, name+".json") }
 
+// originalDNS keeps the DNS the machine had before any tunnel touched it. It
+// is written once, before the first change, and removed only after it has
+// been put back, so a crash or a failed restore never makes a tunnel resolver
+// look like the user's own setting.
+type originalDNS struct {
+	DNS    map[string]string `json:"dns"`
+	Search map[string]string `json:"search"`
+}
+
+func (m *Manager) originalPath() string { return filepath.Join(m.Dir, "dns-original.json") }
+
+func (m *Manager) readOriginal() (originalDNS, bool) {
+	raw, err := os.ReadFile(m.originalPath())
+	if err != nil {
+		return originalDNS{}, false
+	}
+	var o originalDNS
+	if json.Unmarshal(raw, &o) != nil || o.DNS == nil {
+		return originalDNS{}, false
+	}
+	if o.Search == nil {
+		o.Search = map[string]string{}
+	}
+	return o, true
+}
+
 // Iface returns the utun interface a tunnel is currently running on.
 func (m *Manager) Iface(name string) string {
 	raw, err := os.ReadFile(m.statePath(name))
@@ -380,13 +406,31 @@ func (m *Manager) setDNS(ctx context.Context, servers []string, st *tunnelState)
 	if st.Search == nil {
 		st.Search = map[string]string{}
 	}
+	orig, haveOrig := m.readOriginal()
+	if !haveOrig {
+		orig = originalDNS{DNS: map[string]string{}, Search: map[string]string{}}
+	}
 	for _, service := range services {
-		if before := m.dnsValue(ctx, "networksetup", "-getdnsservers", service); before != "" {
-			st.DNS[service] = before
+		if saved, ok := orig.DNS[service]; ok {
+			st.DNS[service] = saved
+		} else if before := m.dnsValue(ctx, "networksetup", "-getdnsservers", service); before != "" {
+			st.DNS[service] = SavedDNS(before, servers)
+			orig.DNS[service] = st.DNS[service]
 		}
-		if search := m.dnsValue(ctx, "networksetup", "-getsearchdomains", service); search != "" {
+		if saved, ok := orig.Search[service]; ok {
+			st.Search[service] = saved
+		} else if search := m.dnsValue(ctx, "networksetup", "-getsearchdomains", service); search != "" {
 			st.Search[service] = search
+			orig.Search[service] = search
 		}
+	}
+	// Recorded before anything changes, so it survives a crash below.
+	if raw, err := json.Marshal(orig); err == nil {
+		if err := os.WriteFile(m.originalPath(), raw, 0o600); err != nil {
+			return fmt.Errorf("save the DNS to restore: %w", err)
+		}
+	}
+	for _, service := range services {
 		args := append([]string{"-setdnsservers", service}, servers...)
 		if err := m.run(ctx, "networksetup", args...); err != nil {
 			return err
@@ -448,6 +492,14 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	st, ok := m.readState(name)
 	if !ok {
 		_ = os.Remove(filepath.Join(nameDir, name+".name"))
+		// A tunnel that died before its state was saved can still have
+		// changed DNS; the saved original puts it back.
+		if orig, have := m.readOriginal(); have {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			m.restoreDNS(ctx, orig.DNS, orig.Search)
+			log.Printf("tunnel %s: DNS put back from the saved original", name)
+		}
 		return nil
 	}
 	// Sent but nothing received points at the network, nothing sent at routing.
@@ -488,15 +540,30 @@ func (m *Manager) restoreNetwork(st tunnelState) {
 			log.Printf("remove endpoint route: %v", err)
 		}
 	}
-	for service, value := range st.DNS {
+	m.restoreDNS(ctx, st.DNS, st.Search)
+}
+
+// restoreDNS puts DNS back and forgets the saved original only when every
+// service took its old value; otherwise the next start or teardown tries again.
+func (m *Manager) restoreDNS(ctx context.Context, dns, search map[string]string) {
+	if orig, ok := m.readOriginal(); ok {
+		dns, search = orig.DNS, orig.Search
+	}
+	ok := true
+	for service, value := range dns {
 		if err := m.run(ctx, "networksetup", RestoreArgs("-setdnsservers", service, value)...); err != nil {
 			log.Printf("restore DNS of %q: %v", service, err)
+			ok = false
 		}
 	}
-	for service, value := range st.Search {
+	for service, value := range search {
 		if err := m.run(ctx, "networksetup", RestoreArgs("-setsearchdomains", service, value)...); err != nil {
 			log.Printf("restore search domains of %q: %v", service, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = os.Remove(m.originalPath())
 	}
 }
 

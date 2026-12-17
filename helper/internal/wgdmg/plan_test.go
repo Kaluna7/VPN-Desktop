@@ -204,3 +204,19 @@ func TestProbeAddrsSkipsTheEndpoint(t *testing.T) {
 		t.Fatalf("unexpected probes %v", got)
 	}
 }
+
+func TestSavedDNSNeverKeepsATunnelResolver(t *testing.T) {
+	tunnel := []string{"10.82.0.1"}
+	if got := SavedDNS("10.82.0.1", tunnel); got != "Empty" {
+		t.Fatalf("a leftover tunnel resolver was kept: %q", got)
+	}
+	if got := SavedDNS("192.168.1.1\n10.82.0.1", tunnel); got != "Empty" {
+		t.Fatalf("a mix with a tunnel resolver was kept: %q", got)
+	}
+	if got := SavedDNS("8.8.8.8\n1.1.1.1", tunnel); got != "8.8.8.8\n1.1.1.1" {
+		t.Fatalf("the user's own DNS was changed: %q", got)
+	}
+	if got := SavedDNS("Empty", tunnel); got != "Empty" {
+		t.Fatalf("got %q", got)
+	}
+}

@@ -215,26 +215,42 @@ export class TunnelController {
       this.stopMonitor();
       this.update({ status: 'disconnecting', desired: false });
       await this.teardownTunnel('user disconnected');
-      await this.disarmKillSwitch();
+      const released = await this.disarmKillSwitch();
       await this.revokeSession();
       this.session = null;
       this.update({
         ...EMPTY_TUNNEL,
-        status: 'disconnected',
-        killSwitchArmed: false,
+        status: released ? 'disconnected' : 'error',
+        killSwitchArmed: !released,
         simulated: this.snapshot.simulated,
+        ...(released
+          ? {}
+          : {
+              error: {
+                code: 'kill_switch_failed',
+                message:
+                  'The kill switch could not be turned off, so the internet stays blocked. Restart the Mac, or quit and reopen Aegis VPN to try again.',
+              },
+            }),
       });
       return this.getState();
     });
   }
 
-  private async disarmKillSwitch(): Promise<void> {
-    try {
-      await this.helper.disarmKillSwitch();
-    } catch {
-      // Reported through killSwitchArmed staying true below.
+  /** Releases the kill switch; true once it is off. One retry, since a
+   * switch left armed keeps the whole machine offline after a disconnect. */
+  private async disarmKillSwitch(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.helper.disarmKillSwitch();
+        this.update({ killSwitchArmed: false });
+        return true;
+      } catch {
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
     }
-    this.update({ killSwitchArmed: false });
+    this.update({ killSwitchArmed: true });
+    return false;
   }
 
   private async teardownTunnel(reason: string): Promise<void> {
