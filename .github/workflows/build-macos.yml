@@ -7,7 +7,8 @@ name: Build macOS
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    # fix/** branches build too, so a fix can be tried on a Mac before it is merged.
+    branches: [main, 'fix/**']
 
 concurrency:
   group: build-macos-${{ github.ref }}
