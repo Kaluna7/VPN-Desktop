@@ -11,7 +11,7 @@ import { fetchEgressIp, resolveHost, resolveHostname, resolvesPublicName, pingHo
 
 const TUNNEL_NAME = 'aegis';
 // The helper this app was built with; an older one is replaced where possible.
-const HELPER_VERSION = 4;
+const HELPER_VERSION = 5;
 // A gateway that is itself tunnelled outward loses room to the outer
 // encapsulation, and how much depends on its own uplink. The handshake only
 // exchanges tiny packets, so a bad MTU shows up later as "connected but no
@@ -22,6 +22,12 @@ const HANDSHAKE_TIMEOUT_MS = 25_000;
 const HANDSHAKE_STALE_MS = 200_000;
 const MONITOR_INTERVAL_MS = 3_000;
 const EGRESS_CHECK_EVERY = 4;
+// Consecutive failed exit checks, with nothing received in between, before a
+// connected tunnel counts as lost: 3 x 4 x 3 s, so never less than 30 s.
+const EGRESS_FAILS_BEFORE_LOST = 3;
+// How long a direct config (Proton and the like) gets to show that data comes
+// back after the handshake before the attempt is reported as failed.
+const DIRECT_DATA_TIMEOUT_MS = 30_000;
 const MAX_RECONNECT = 5;
 const BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 
@@ -101,6 +107,9 @@ export class TunnelController {
   private lastBytes = { rx: 0, tx: 0, at: 0 };
   private tick = 0;
   private egressFailStreak = 0;
+  private lastEgressRx = 0;
+  /** Exposed for tests; see DIRECT_DATA_TIMEOUT_MS. */
+  directDataTimeoutMs = DIRECT_DATA_TIMEOUT_MS;
   private helperRelays = false;
   // Set once the relay was what worked, so this run does not wait for the
   // direct tunnel to fail again on every connect.
@@ -142,7 +151,7 @@ export class TunnelController {
       // The helper may not be installed yet; nothing to clean in that case.
     }
     try {
-      await this.helper.removeTunnel(TUNNEL_NAME);
+      await this.helper.removeTunnel(TUNNEL_NAME, 'app start: clearing a tunnel left by a previous run');
     } catch {
       // A missing tunnel is already torn down.
     }
@@ -162,7 +171,7 @@ export class TunnelController {
       this.stopMonitor();
       const active = this.snapshot.status === 'connected' || this.snapshot.status === 'reconnecting' || this.snapshot.status === 'handshake_wait';
       if (active || this.snapshot.killSwitchArmed) {
-        await this.teardownTunnel();
+        await this.teardownTunnel(`user chose another connection (${serverId})`);
         if (this.session) await this.revokeSession();
       }
       this.session = null;
@@ -190,7 +199,7 @@ export class TunnelController {
       this.cancelReconnect();
       this.stopMonitor();
       this.update({ status: 'disconnecting', desired: false });
-      await this.teardownTunnel();
+      await this.teardownTunnel('user disconnected');
       await this.disarmKillSwitch();
       await this.revokeSession();
       this.session = null;
@@ -213,9 +222,9 @@ export class TunnelController {
     this.update({ killSwitchArmed: false });
   }
 
-  private async teardownTunnel(): Promise<void> {
+  private async teardownTunnel(reason: string): Promise<void> {
     try {
-      await this.helper.removeTunnel(TUNNEL_NAME);
+      await this.helper.removeTunnel(TUNNEL_NAME, reason);
     } catch {
       // A missing tunnel is already torn down.
     }
@@ -242,7 +251,7 @@ export class TunnelController {
   async shutdown(): Promise<void> {
     this.cancelReconnect();
     this.stopMonitor();
-    await this.teardownTunnel();
+    await this.teardownTunnel('app is quitting');
     await this.disarmKillSwitch();
   }
 
@@ -357,7 +366,7 @@ export class TunnelController {
           const access = await this.api.relayAccess((this.vault.device ?? (device as StoredDevice)).id);
           relay = { url: access.url, ip: relayIp, access_token: access.accessToken, device_token: access.deviceToken };
         } catch (error) {
-          await this.abortAttempt(keepArmedOnFailure);
+          await this.abortAttempt(keepArmedOnFailure, 'the HTTPS relay could not be opened');
           this.handleFailure(error);
           return;
         }
@@ -381,7 +390,7 @@ export class TunnelController {
           this.vault.settings.ipv6Block,
         );
       } catch (error) {
-        await this.abortAttempt(keepArmedOnFailure);
+        await this.abortAttempt(keepArmedOnFailure, 'the config was rejected');
         this.fail('bad_config', `The VPN configuration was rejected: ${describe(error, 'invalid values')}.`);
         return;
       }
@@ -391,7 +400,7 @@ export class TunnelController {
         await this.helper.installTunnel(TUNNEL_NAME, configText, relay);
       } catch (error) {
         this.preferRelay = false;
-        await this.abortAttempt(keepArmedOnFailure);
+        await this.abortAttempt(keepArmedOnFailure, `the helper could not start the tunnel: ${describe(error, 'unknown error')}`);
         this.fail(codeFor(error), describe(error, 'The WireGuard tunnel could not be started.'));
         return;
       }
@@ -399,47 +408,78 @@ export class TunnelController {
       this.update({ status: 'handshake_wait' });
       handshake = await this.waitForHandshake();
       if (!handshake && canRelay && this.snapshot.status === 'handshake_wait') {
-        await this.teardownTunnel();
+        await this.teardownTunnel(`no handshake with ${endpointIp} within ${HANDSHAKE_TIMEOUT_MS / 1000}s at MTU ${mtu}; trying the HTTPS relay`);
         useRelayNext();
         continue;
       }
       if (!handshake) {
         this.preferRelay = false;
-        await this.abortAttempt(keepArmedOnFailure);
+        await this.abortAttempt(keepArmedOnFailure, `no handshake with ${endpointIp} within ${HANDSHAKE_TIMEOUT_MS / 1000}s`);
         this.fail('handshake_timeout', imported ? `The VPN server did not answer. ${WIREGUARD_BLOCKED}` : 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
+        return;
+      }
+
+      if (imported) {
+        // A direct server (Proton and the like) is the one the user picked: it
+        // gets up to 30 s to show that data comes back, checked against public
+        // IP echo services through the tunnel, and is never swapped for
+        // another server here.
+        const waited = await this.waitForData(handshake.rx, envelope.convergence_urls);
+        egress = waited.egress;
+        if (egress) break;
+        const seconds = Math.round(this.directDataTimeoutMs / 1000);
+        if (waited.received && attempts.length > 0) {
+          await this.teardownTunnel(`data came back from ${endpointIp} but no IP echo answered at MTU ${mtu}; trying a lower MTU`);
+          continue;
+        }
+        if (waited.received) {
+          await this.abortAttempt(keepArmedOnFailure, `data came back from ${endpointIp} but the exit address could not be verified`);
+          this.fail('egress_unverified', `Connected to ${envelope.server.name}, but no public IP check answered through it within ${seconds} seconds. The tunnel was stopped.`);
+          return;
+        }
+        await this.abortAttempt(
+          keepArmedOnFailure,
+          `handshake OK but no data came back from ${endpointIp} within ${seconds}s (received ${waited.rx} bytes, handshake only)`,
+        );
+        this.fail(
+          'no_data',
+          `Handshake OK, but no data came back from ${envelope.server.name} (${endpointIp}) within ${seconds} seconds. ` +
+            'The server accepted the key and drops the traffic: download a fresh config for this device, or try another network. ' +
+            'The app did not switch to another server.',
+        );
         return;
       }
 
       // One retry: a freshly installed tunnel drops the first packets while
       // Windows finishes binding routes, which is not a real MTU problem.
       egress = await fetchEgressIp(envelope.convergence_urls);
-      const blocked = !egress && (canRelay || imported !== undefined) && (await this.nothingReceivedSince(handshake.rx));
+      const blocked = !egress && canRelay && (await this.nothingReceivedSince(handshake.rx));
       if (!egress && !blocked) egress = await fetchEgressIp(envelope.convergence_urls);
       if (egress) break;
       // Data does not cross the tunnel at this MTU; drop it before retrying.
-      await this.teardownTunnel();
-      if (blocked && imported) {
-        await this.abortAttempt(keepArmedOnFailure);
-        this.fail('wireguard_blocked', WIREGUARD_BLOCKED);
-        return;
-      }
+      await this.teardownTunnel(
+        blocked
+          ? `handshake OK but nothing came back from ${endpointIp} at MTU ${mtu}; trying the HTTPS relay`
+          : `no IP echo answered through ${endpointIp} at MTU ${mtu}`,
+      );
       if (blocked || (canRelay && attempts.length === 0)) useRelayNext();
     }
     if (!imported) this.preferRelay = relayed && egress !== null;
 
     if (!egress || !handshake) {
-      await this.abortAttempt(keepArmedOnFailure);
+      await this.abortAttempt(keepArmedOnFailure, 'every MTU tried, the exit address was never verified');
       this.fail('egress_unverified', 'The tunnel came up but the exit address could not be verified.');
       return;
     }
     if (envelope.egress_ip && egress.ip !== envelope.egress_ip) {
-      await this.abortAttempt(keepArmedOnFailure);
+      await this.abortAttempt(keepArmedOnFailure, `traffic left from ${egress.ip} instead of ${envelope.egress_ip}`);
       this.fail('egress_mismatch', `Traffic left from ${egress.ip} instead of ${envelope.egress_ip}. The tunnel was stopped.`);
       return;
     }
     const dnsOk = await this.verifyDns();
     const latency = await pingHost(endpointIp);
     this.egressFailStreak = 0;
+    this.lastEgressRx = 0;
     this.lastBytes = { rx: handshake.rx, tx: handshake.tx, at: Date.now() };
     this.update({
       status: 'connected',
@@ -550,8 +590,8 @@ export class TunnelController {
     // fail already released the kill switch: nothing is left to escape through.
   }
 
-  private async abortAttempt(keepArmed: boolean): Promise<void> {
-    await this.teardownTunnel();
+  private async abortAttempt(keepArmed: boolean, reason: string): Promise<void> {
+    await this.teardownTunnel(`connect failed: ${reason}`);
     // Released first: while armed it also blocks the API call that revokes.
     if (!keepArmed) await this.disarmKillSwitch();
     await this.revokeSession();
@@ -577,6 +617,36 @@ export class TunnelController {
       await delay(1000);
     }
     return null;
+  }
+
+  /**
+   * Waits for proof that a direct tunnel carries data: an IP echo answer
+   * through it. Also reports whether anything at all came back after the
+   * handshake, which tells "server drops our data" from "slow echo service".
+   */
+  private async waitForData(
+    rxAtHandshake: number,
+    urls: string[],
+  ): Promise<{ egress: { ip: string; url: string } | null; received: boolean; rx: number }> {
+    const deadline = Date.now() + this.directDataTimeoutMs;
+    let rx = rxAtHandshake;
+    for (;;) {
+      const egress = await fetchEgressIp(urls);
+      rx = await this.currentRx(rx);
+      if (egress) return { egress, received: rx > rxAtHandshake, rx };
+      if (Date.now() >= deadline || this.snapshot.status !== 'handshake_wait') break;
+      await delay(1000);
+    }
+    return { egress: null, received: rx > rxAtHandshake, rx };
+  }
+
+  private async currentRx(fallback: number): Promise<number> {
+    try {
+      const status = await this.helper.tunnelStatus(TUNNEL_NAME);
+      return status.peers?.[0]?.rx_bytes ?? fallback;
+    } catch {
+      return fallback;
+    }
   }
 
   /**
@@ -646,12 +716,22 @@ export class TunnelController {
     }
 
     if (this.tick % EGRESS_CHECK_EVERY === 0) {
-      const probe = await fetchEgressIp(this.session.convergenceUrls, 2500);
+      const probe = await fetchEgressIp(this.session.convergenceUrls, 4000);
       const expected = this.session.egressIp;
-      if (!probe || (expected && probe.ip !== expected)) {
+      // A slow echo service is not a dead tunnel: while data keeps coming
+      // back, a missing answer does not count against the connection.
+      const receiving = peer.rx_bytes > this.lastEgressRx;
+      this.lastEgressRx = peer.rx_bytes;
+      if (probe && expected && probe.ip !== expected) {
         this.egressFailStreak++;
         if (this.egressFailStreak >= 2) {
-          this.tunnelLost('egress_changed', probe ? `Traffic left from ${probe.ip} instead of ${expected}.` : 'The exit address could not be verified while connected.');
+          this.tunnelLost('egress_changed', `Traffic left from ${probe.ip} instead of ${expected}.`);
+          return;
+        }
+      } else if (!probe) {
+        if (!receiving) this.egressFailStreak++;
+        if (this.egressFailStreak >= EGRESS_FAILS_BEFORE_LOST) {
+          this.tunnelLost('egress_changed', 'Nothing came back through the tunnel and the exit address could not be verified for 30 seconds.');
           return;
         }
       } else {
@@ -691,7 +771,7 @@ export class TunnelController {
       void this.enqueue(async () => {
         if (this.snapshot.status !== 'reconnecting') return;
         try {
-          await this.helper.removeTunnel(TUNNEL_NAME);
+          await this.helper.removeTunnel(TUNNEL_NAME, `reconnecting to the same server after: ${this.snapshot.error?.message ?? 'tunnel lost'}`);
         } catch {
           // A missing tunnel is already down; the reconnect still proceeds.
         }

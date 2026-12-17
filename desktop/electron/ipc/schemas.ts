@@ -19,6 +19,7 @@ export const settingsPatchSchema = z
     autoReconnect: z.boolean(),
     dnsLeakProtection: z.boolean(),
     ipv6Block: z.boolean(),
+    directFallback: z.boolean(),
     preferredServerId: z.string().uuid().nullable(),
   })
   .partial()

@@ -221,6 +221,18 @@ computer only.
   `PERSONAL_CONFIG_DIR/<user id>/` (mode 600). It then appears after sign-in, and
   it must never be committed: this repository is public.
 - Use one config per computer: two devices with the same key disconnect each other.
-- There is no HTTPS fallback of its own. When the network drops WireGuard the app
-  switches to our gateway in the same country, if there is one; otherwise
-  `wireguard_blocked` or `handshake_timeout` is shown.
+- A direct config is never swapped for another server on its own. After the
+  handshake the app waits up to 30 seconds for data (an IP check such as
+  `https://api.ipify.org` through the tunnel). When only the 92 byte handshake
+  answer came back it stops with `no_data` ("Handshake OK, but no data came
+  back"); without a handshake it shows `handshake_timeout`. Switching to our
+  gateway in the same country only happens with Settings > "Fall back to an
+  Aegis server when a direct config fails" turned on (off by default).
+- The macOS helper log `/Library/Logs/AegisVPN-helper.log` shows, per connect:
+  `starting (direct) with endpoint=... address=... dns=... mtu=...` (never a
+  private key), `interface address ... set`, `route to 1.1.1.1 goes through
+  utunN`, `DNS set to ...`, the counters every 30 s (`received ... bytes` must
+  keep growing), and `tunnel.remove "aegis": <reason>` for every close. A route
+  check that names another interface means another VPN or a leftover tunnel
+  holds the default route; the connect then fails instead of sending traffic
+  with the wrong source address.

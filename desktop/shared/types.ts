@@ -80,6 +80,12 @@ export interface Settings {
   autoReconnect: boolean;
   dnsLeakProtection: boolean;
   ipv6Block: boolean;
+  /**
+   * When a direct config (for example Proton) fails, try our own gateway in
+   * the same country instead. Off by default: the user picked that server, so
+   * a failure is shown rather than silently connecting somewhere else.
+   */
+  directFallback: boolean;
   preferredServerId: string | null;
 }
 
@@ -121,6 +127,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoReconnect: true,
   dnsLeakProtection: true,
   ipv6Block: true,
+  directFallback: false,
   preferredServerId: null,
 };
 

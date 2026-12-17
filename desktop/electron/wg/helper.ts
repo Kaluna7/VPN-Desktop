@@ -140,8 +140,9 @@ export class HelperClient {
     await this.call<{ installed: boolean }>('tunnel.install', { name, config, relay });
   }
 
-  async removeTunnel(name: string): Promise<void> {
-    await this.call<{ removed: boolean }>('tunnel.remove', { name });
+  /** reason only goes to the helper log, to tell why a tunnel was closed. */
+  async removeTunnel(name: string, reason?: string): Promise<void> {
+    await this.call<{ removed: boolean }>('tunnel.remove', { name, reason });
   }
 
   async tunnelStatus(name: string): Promise<HelperStatus> {

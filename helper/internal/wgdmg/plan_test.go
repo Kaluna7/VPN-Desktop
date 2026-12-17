@@ -162,3 +162,45 @@ func TestParseRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestSummaryNeverHoldsKeys(t *testing.T) {
+	priv := strings.Repeat("B", 43) + "="
+	cfg, err := ParseConfig(strings.Replace(testConfig(), "PrivateKey = "+testKey, "PrivateKey = "+priv, 1))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	cfg.Peer.Preshared = strings.Repeat("C", 43) + "="
+	got := cfg.Summary()
+	if strings.Contains(got, priv) || strings.Contains(got, cfg.Peer.Preshared) {
+		t.Fatalf("summary leaks a key: %s", got)
+	}
+	for _, want := range []string{"address=10.80.0.3/32", "dns=10.80.0.1", "mtu=1280", "endpoint=2.25.248.184:51821", "preshared=true"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("summary %q misses %q", got, want)
+		}
+	}
+}
+
+func TestParseErrorNeverRepeatsAKeyLine(t *testing.T) {
+	_, err := ParseConfig("[Interface]\nPrivateKey " + testKey + "\n")
+	if err == nil || strings.Contains(err.Error(), testKey) {
+		t.Fatalf("expected an error without the key, got %v", err)
+	}
+}
+
+func TestIfaceHasAddress(t *testing.T) {
+	out := "utun5: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1420\n\tinet 10.2.0.2 --> 10.2.0.2 netmask 0xffffffff\n"
+	if !IfaceHasAddress(out, "10.2.0.2") {
+		t.Fatal("address not found")
+	}
+	if IfaceHasAddress(out, "10.80.0.3") || IfaceHasAddress(out, "10.2.0.20") {
+		t.Fatal("wrong address accepted")
+	}
+}
+
+func TestProbeAddrsSkipsTheEndpoint(t *testing.T) {
+	got := ProbeAddrs([]string{"0.0.0.0/1", "128.0.0.0/1", "10.0.0.0/8"}, "208.67.222.222")
+	if len(got) != 1 || got[0] != "1.1.1.1" {
+		t.Fatalf("unexpected probes %v", got)
+	}
+}

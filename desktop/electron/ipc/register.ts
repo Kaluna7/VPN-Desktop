@@ -308,14 +308,15 @@ export class SessionManager {
   }
 
   /**
-   * Connects to the chosen location. Where the network drops WireGuard, our own
-   * gateway in the same country still works, because it can go over HTTPS.
+   * Connects to the chosen location, and only to it. A direct config that
+   * fails reports its error; switching to our gateway in the same country
+   * happens only when the user turned "directFallback" on in Settings.
    */
   async connect(serverId: string): Promise<TunnelSnapshot> {
     const state = await this.ctx.controller.connect(serverId);
     const config = this.ctx.vault.imports.find((c) => c.id === serverId);
-    const blocked = state.error?.code === 'wireguard_blocked' || state.error?.code === 'handshake_timeout';
-    if (!config || !blocked) return state;
+    const failed = state.error?.code === 'wireguard_blocked' || state.error?.code === 'handshake_timeout' || state.error?.code === 'no_data';
+    if (!config || !failed || !this.settings().directFallback) return state;
     const gateway = this.serverRows.find((row) => row.country_code === config.countryCode && row.status === 'online');
     return gateway ? this.ctx.controller.connect(gateway.id) : state;
   }

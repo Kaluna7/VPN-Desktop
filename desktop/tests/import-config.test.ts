@@ -108,14 +108,14 @@ function setup(endpoint?: string, rx: number[] = [92]) {
       present: true,
       peers: [{ latest_handshake: Math.floor(Date.now() / 1000), rx_bytes: rx.length > 1 ? rx.shift() : rx[0], tx_bytes: 1 }],
     }),
-    removeTunnel: async () => undefined,
+    removeTunnel: async (_name: string, reason?: string) => void log.push(`remove: ${reason}`),
     armKillSwitch: async (p: KillSwitchArmParams) => void log.push(`arm ${p.endpoint_ip}:${p.endpoint_port}`),
     disarmKillSwitch: async () => void log.push('disarm'),
   };
   const vault = {
     tokens: { accessToken: 'a', refreshToken: 'r', expiresAt: 0 },
     device: undefined,
-    settings: { killSwitch: true, ipv6Block: true, autoReconnect: false },
+    settings: { killSwitch: true, ipv6Block: true, autoReconnect: false, directFallback: false },
     imports: [] as ImportedConfig[],
     setImports(next: ImportedConfig[]) {
       this.imports = next;
@@ -125,6 +125,7 @@ function setup(endpoint?: string, rx: number[] = [92]) {
     setDevice: () => undefined,
   };
   const controller = new TunnelController(api as never, vault as unknown as Vault, helper as never, () => undefined);
+  controller.directDataTimeoutMs = 0;
   const picked = { name: 'laptop.conf', text: proton('', endpoint) };
   const session = new SessionManager({
     api: api as unknown as ApiClient,
@@ -146,7 +147,7 @@ describe('connecting with an imported config', () => {
     const added = await t.session.importConfig();
     const state = await t.controller.connect(added!.id);
     expect(state).toMatchObject({ status: 'connected', serverName: 'Singapore (direct)', publicIp: '203.0.113.7', latencyMs: 41 });
-    expect(t.log).toEqual(['arm 203.0.113.5:51820', 'install']);
+    expect(t.log.filter((l) => !l.startsWith('remove'))).toEqual(['arm 203.0.113.5:51820', 'install']);
     expect(t.configs[0]).toContain('Endpoint = 203.0.113.5:51820');
     expect(t.configs[0]).toContain('AllowedIPs = 0.0.0.0/0\n');
     expect(t.configs[0]).not.toContain('PresharedKey');
@@ -155,14 +156,42 @@ describe('connecting with an imported config', () => {
     expect(t.api.vpnDisconnect).not.toHaveBeenCalled();
   });
 
-  it('says so when the network drops WireGuard data, and releases the kill switch', async () => {
+  it('says "handshake OK but no data" when only the handshake came back, and releases the kill switch', async () => {
     fetchEgressIp.mockResolvedValue(null);
     const t = setup();
     const added = await t.session.importConfig();
     const state = await t.controller.connect(added!.id);
-    expect(state.error?.code).toBe('wireguard_blocked');
-    expect(t.log).toEqual(['arm 203.0.113.1:51820', 'install', 'disarm']);
+    expect(state.error?.code).toBe('no_data');
+    expect(state.error?.message).toMatch(/Handshake OK, but no data came back/);
+    expect(state.error?.message).toMatch(/did not switch to another server/);
+    expect(t.log).toEqual([
+      'arm 203.0.113.1:51820',
+      'install',
+      'remove: connect failed: handshake OK but no data came back from 203.0.113.1 within 0s (received 92 bytes, handshake only)',
+      'disarm',
+    ]);
     expect(t.api.relayAccess).not.toHaveBeenCalled();
+  });
+
+  it('keeps the address, DNS and MTU of the selected config', async () => {
+    fetchEgressIp.mockResolvedValue({ ip: '203.0.113.7', url: 'https://api.ipify.org' });
+    const t = setup();
+    const added = await t.session.importConfig();
+    await t.controller.connect(added!.id);
+    expect(t.configs[0]).toContain('Address = 10.2.0.2/32\n');
+    expect(t.configs[0]).toContain('DNS = 10.2.0.1\n');
+    expect(t.configs[0]).toContain('MTU = 1420\n');
+    expect(t.configs[0]).not.toContain('10.80.0.');
+  });
+
+  it('waits for data on a direct server before giving up', async () => {
+    fetchEgressIp.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValue({ ip: '203.0.113.7', url: 'https://api.ipify.org' });
+    const t = setup(undefined, [92, 92, 92, 5000]);
+    t.controller.directDataTimeoutMs = 10_000;
+    const added = await t.session.importConfig();
+    const state = await t.controller.connect(added!.id);
+    expect(state).toMatchObject({ status: 'connected', publicIp: '203.0.113.7' });
+    expect(fetchEgressIp).toHaveBeenCalledTimes(3);
   });
 
   it('lists imported configs while the API is down and replaces a repeated import', async () => {
@@ -198,8 +227,23 @@ describe('connecting with an imported config', () => {
     expect(t.vault.imports).toEqual([]);
   });
 
-  it('falls back to our gateway in the same country when WireGuard is blocked', async () => {
+  it('never switches a failed direct config to our gateway by default', async () => {
     const t = setup();
+    const gateway = { id: 'sg-gateway', country_code: 'SG', status: 'online', capacity: {} };
+    t.api.listServers.mockResolvedValue([gateway]);
+    t.api.personalConfigs.mockResolvedValue([{ name: 'a.conf', text: proton() }]);
+    const [direct] = await t.session.servers();
+    const connect = vi.spyOn(t.controller, 'connect');
+    fetchEgressIp.mockResolvedValue(null);
+    const state = await t.session.connect(direct.id);
+    expect(connect.mock.calls.map(([id]) => id)).toEqual([direct.id]);
+    expect(state.error?.code).toBe('no_data');
+    expect(t.api.vpnConnect).not.toHaveBeenCalled();
+  });
+
+  it('falls back to our gateway in the same country only when the user turned that on', async () => {
+    const t = setup();
+    t.vault.settings.directFallback = true;
     const gateway = { id: 'sg-gateway', country_code: 'SG', status: 'online', capacity: {} };
     t.api.listServers.mockResolvedValue([{ ...gateway, id: 'us', country_code: 'US' }, gateway]);
     t.api.personalConfigs.mockResolvedValue([{ name: 'a.conf', text: proton() }]);

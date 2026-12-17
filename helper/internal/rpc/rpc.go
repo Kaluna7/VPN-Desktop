@@ -18,7 +18,7 @@ import (
 // Version is reported by ping. Raise it when the desktop needs a newer helper:
 // on macOS the app then replaces the installed one. Keep HELPER_VERSION in
 // desktop/electron/tunnel/controller.ts and the smoke test equal to it.
-const Version = 4
+const Version = 5
 
 type Request struct {
 	ID     string          `json:"id"`
@@ -76,6 +76,30 @@ type nameParams struct {
 	Name string `json:"name"`
 }
 
+type removeParams struct {
+	Name string `json:"name"`
+	// Reason says why the app closes the tunnel; it only goes to the log.
+	Reason string `json:"reason,omitempty"`
+}
+
+// cleanReason keeps a caller supplied reason to one short printable line.
+func cleanReason(reason string) string {
+	out := make([]rune, 0, len(reason))
+	for _, r := range reason {
+		if len(out) >= 200 {
+			break
+		}
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return "no reason given"
+	}
+	return string(out)
+}
+
 type killSwitchStatus struct {
 	Armed bool `json:"armed"`
 }
@@ -113,10 +137,11 @@ func (h *Handler) dispatch(ctx context.Context, req Request) (any, error) {
 		return map[string]any{"installed": true}, nil
 
 	case "tunnel.remove":
-		var p nameParams
+		var p removeParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, errors.New("invalid params")
 		}
+		log.Printf("tunnel.remove %q: %s", p.Name, cleanReason(p.Reason))
 		if err := h.Tunnels.Remove(ctx, p.Name); err != nil {
 			return nil, err
 		}

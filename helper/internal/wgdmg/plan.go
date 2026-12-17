@@ -50,6 +50,10 @@ func ParseConfig(text string) (Config, error) {
 		}
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
+			// The line may hold a key: never repeat it in an error that gets logged.
+			if lower := strings.ToLower(line); strings.Contains(lower, "privatekey") || strings.Contains(lower, "presharedkey") {
+				return Config{}, errors.New("unreadable key line in config")
+			}
 			return Config{}, fmt.Errorf("unreadable config line %q", line)
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
@@ -108,6 +112,58 @@ func ParseConfig(text string) (Config, error) {
 		return Config{}, errors.New("config has no allowed ips")
 	}
 	return cfg, nil
+}
+
+// Summary describes the config for the log. It names the peer by its public
+// key and never includes the private or preshared key.
+func (c Config) Summary() string {
+	mtu := "default"
+	if c.MTU > 0 {
+		mtu = strconv.Itoa(c.MTU)
+	}
+	return fmt.Sprintf("endpoint=%s peer=%s address=%s dns=%s mtu=%s allowed_ips=%s keepalive=%d preshared=%t",
+		c.Peer.Endpoint, c.Peer.PublicKey, c.Address, strings.Join(c.DNS, ","), mtu,
+		strings.Join(c.Peer.AllowedIPs, ","), c.Peer.Keepalive, c.Peer.Preshared != "")
+}
+
+// HostAddress is the address part of the interface Address ("10.2.0.2/32").
+func (c Config) HostAddress() string {
+	return strings.TrimSpace(strings.Split(c.Address, "/")[0])
+}
+
+// IfaceHasAddress reports whether "ifconfig <iface>" lists ip as an IPv4
+// address of the interface.
+func IfaceHasAddress(ifconfigOut, ip string) bool {
+	for _, line := range strings.Split(ifconfigOut, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "inet" && fields[1] == ip {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeAddrs picks public addresses whose route must point into the tunnel
+// once its routes are in: one in each half of a split default route. The
+// endpoint is skipped, because it is pinned outside the tunnel on purpose.
+func ProbeAddrs(routes []string, endpoint string) []string {
+	var out []string
+	for _, r := range routes {
+		var probe string
+		switch r {
+		case "0.0.0.0/1":
+			probe = "1.1.1.1"
+		case "128.0.0.0/1":
+			probe = "208.67.222.222"
+		default:
+			continue
+		}
+		if probe == endpoint {
+			continue
+		}
+		out = append(out, probe)
+	}
+	return out
 }
 
 // UAPIKey converts a base64 WireGuard key to the hex form wg UAPI speaks.

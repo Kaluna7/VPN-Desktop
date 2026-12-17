@@ -62,6 +62,11 @@ export function SettingsPage() {
           checked={settings.autoReconnect}
           onChange={(next) => void update({ autoReconnect: next })}
         />
+        <SettingRow
+          title="Fall back to an Aegis server when a direct config fails"
+          checked={settings.directFallback}
+          onChange={(next) => void update({ directFallback: next })}
+        />
       </section>
     </div>
   );

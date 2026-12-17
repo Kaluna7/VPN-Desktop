@@ -43,10 +43,16 @@ type Manager struct {
 	procs map[string]*os.Process
 	// relays holds the HTTPS relay of each tunnel that uses one.
 	relays map[string]*relay.Client
+	// statusLogged is when each tunnel's counters were last written to the log.
+	statusLogged map[string]time.Time
 }
 
+// statusLogEvery spaces out the periodic counter lines in the helper log, so
+// a working tunnel shows "received" growing without flooding the file.
+const statusLogEvery = 30 * time.Second
+
 func NewManager(dir, binDir string, r wireguard.Runner) *Manager {
-	return &Manager{Dir: dir, BinDir: binDir, Runner: r, procs: map[string]*os.Process{}, relays: map[string]*relay.Client{}}
+	return &Manager{Dir: dir, BinDir: binDir, Runner: r, procs: map[string]*os.Process{}, relays: map[string]*relay.Client{}, statusLogged: map[string]time.Time{}}
 }
 
 type tunnelState struct {
@@ -125,8 +131,14 @@ func (m *Manager) install(ctx context.Context, name, cfgText string, target *rel
 		cfg.Peer.Endpoint, outside = client.Endpoint, target.IP
 		log.Printf("tunnel %s: using the HTTPS relay at %s", name, target.IP)
 	}
+	mode := "direct"
+	if target != nil {
+		mode = "relay via " + target.IP
+	}
+	log.Printf("tunnel %s: starting (%s) with %s", name, mode, cfg.Summary())
 	st, err := m.start(ctx, name, cfg, outside)
 	if err != nil {
+		log.Printf("tunnel %s: start failed, nothing left running: %v", name, err)
 		m.closeRelay(name)
 		_ = os.Remove(confPath)
 		return err
@@ -138,6 +150,7 @@ func (m *Manager) install(ctx context.Context, name, cfgText string, target *rel
 	if err := os.WriteFile(m.statePath(name), raw, 0o600); err != nil {
 		return fmt.Errorf("save tunnel state: %w", err)
 	}
+	log.Printf("tunnel %s: up on %s (pid %d), routes %s", name, st.Iface, st.PID, strings.Join(st.Routes, ","))
 	return nil
 }
 
@@ -240,9 +253,17 @@ func (m *Manager) applyConfig(sock string, cfg Config) error {
 }
 
 func (m *Manager) configure(ctx context.Context, iface string, cfg Config, outside string, st *tunnelState) error {
-	if err := m.run(ctx, "ifconfig", iface, "inet", cfg.Address, strings.Split(cfg.Address, "/")[0], "alias"); err != nil {
+	// The address comes from the selected config's Address line. A server such
+	// as Proton drops every packet whose source is not exactly that address, so
+	// it is read back instead of trusting ifconfig's exit code.
+	addr := cfg.HostAddress()
+	if err := m.run(ctx, "ifconfig", iface, "inet", cfg.Address, addr, "alias"); err != nil {
 		return err
 	}
+	if out, err := m.Runner.Run(ctx, "ifconfig", iface); err != nil || !IfaceHasAddress(out, addr) {
+		return fmt.Errorf("the tunnel interface %s did not take the address %s from the config", iface, addr)
+	}
+	log.Printf("tunnel %s: interface address %s set", iface, cfg.Address)
 	if cfg.MTU > 0 {
 		if err := m.run(ctx, "ifconfig", iface, "mtu", strconv.Itoa(cfg.MTU)); err != nil {
 			return err
@@ -270,8 +291,33 @@ func (m *Manager) configure(ctx context.Context, iface string, cfg Config, outsi
 		}
 		st.Routes = append(st.Routes, r)
 	}
+	if err := m.verifyRoutes(ctx, iface, st.Routes, st.Endpoint); err != nil {
+		return err
+	}
 	if len(cfg.DNS) > 0 {
-		return m.setDNS(ctx, cfg.DNS, st)
+		if err := m.setDNS(ctx, cfg.DNS, st); err != nil {
+			return err
+		}
+		log.Printf("tunnel %s: DNS set to %s", iface, strings.Join(cfg.DNS, ","))
+	}
+	return nil
+}
+
+// verifyRoutes reads back where internet traffic now goes. route(8) on macOS
+// can report success when the kernel kept an older route, for example one a
+// leftover tunnel or another VPN still holds: traffic then never reaches this
+// tunnel, or leaves it with the wrong source address.
+func (m *Manager) verifyRoutes(ctx context.Context, iface string, routes []string, endpoint string) error {
+	for _, probe := range ProbeAddrs(routes, endpoint) {
+		out, err := m.Runner.Run(ctx, "route", "-n", "get", "-inet", probe)
+		if err != nil {
+			return fmt.Errorf("read the route to %s: %w", probe, err)
+		}
+		got := ParseRoute(out)
+		if got.Interface != iface {
+			return fmt.Errorf("traffic to %s would use %q instead of the tunnel %s: another VPN or a leftover tunnel holds the route", probe, got.Interface, iface)
+		}
+		log.Printf("tunnel %s: route to %s goes through %s", iface, probe, got.Interface)
 	}
 	return nil
 }
@@ -421,7 +467,9 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 	_ = os.Remove(filepath.Join(m.Dir, name+".conf"))
 	m.mu.Lock()
 	delete(m.procs, name)
+	delete(m.statusLogged, name)
 	m.mu.Unlock()
+	log.Printf("tunnel %s on %s: closed, routes and DNS put back", name, st.Iface)
 	return nil
 }
 
@@ -491,6 +539,7 @@ func (m *Manager) Status(ctx context.Context, name string) (wireguard.Status, er
 	if err != nil {
 		return wireguard.Status{}, err
 	}
+	m.logCounters(name, st.Iface, parsed)
 	return parsed, nil
 }
 
@@ -576,4 +625,27 @@ func uapi(sock, request string) (string, error) {
 		}
 	}
 	return sb.String(), nil
+}
+
+// logCounters writes the peer counters now and then. "received" growing is
+// what proves data comes back, not just the 92 byte handshake answer.
+func (m *Manager) logCounters(name, iface string, status wireguard.Status) {
+	if len(status.Peers) == 0 {
+		return
+	}
+	m.mu.Lock()
+	due := time.Since(m.statusLogged[name]) >= statusLogEvery
+	if due {
+		m.statusLogged[name] = time.Now()
+	}
+	m.mu.Unlock()
+	if !due {
+		return
+	}
+	p := status.Peers[0]
+	ago := "never"
+	if p.LatestHandshake > 0 {
+		ago = time.Since(time.Unix(p.LatestHandshake, 0)).Round(time.Second).String() + " ago"
+	}
+	log.Printf("tunnel %s on %s: handshake %s, received %d bytes, sent %d bytes", name, iface, ago, p.RxBytes, p.TxBytes)
 }
