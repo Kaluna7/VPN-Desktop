@@ -34,6 +34,9 @@ type ServerRef struct {
 	City        string `json:"city"`
 	Endpoint    string `json:"endpoint"`
 	Port        int    `json:"port"`
+	// RelayURL is the HTTPS relay next to the gateway; the client appends
+	// /{device_id}. Empty means the control plane's own relay.
+	RelayURL string `json:"relay_url,omitempty"`
 }
 
 type ConnectResult struct {
@@ -62,6 +65,7 @@ func buildEnvelope(srv model.Server, peer model.Peer, sessionID string) ConnectR
 			City:        srv.City,
 			Endpoint:    srv.Endpoint,
 			Port:        srv.Port,
+			RelayURL:    srv.RelayURL,
 		},
 		Config: ConfigEnvelope{
 			Address:             peer.AssignedIP + "/32",

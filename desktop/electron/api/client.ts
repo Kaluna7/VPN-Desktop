@@ -49,7 +49,16 @@ export interface ConfigEnvelope {
 
 export interface ConnectResponse {
   session_id: string;
-  server: { id: string; name: string; country_code: string; city: string; endpoint: string; port: number };
+  server: {
+    id: string;
+    name: string;
+    country_code: string;
+    city: string;
+    endpoint: string;
+    port: number;
+    /** HTTPS relay next to the gateway; absent means the API relays. */
+    relay_url?: string;
+  };
   config: ConfigEnvelope;
   egress_ip: string;
   convergence_urls: string[];
@@ -246,15 +255,20 @@ export class ApiClient {
     await this.sendWithDevice('POST', '/vpn/disconnect', { device_id: deviceId, session_id: sessionId });
   }
 
-  /** Where the HTTPS relay for this device is and the credentials to open it. */
-  async relayAccess(deviceId: string): Promise<{ url: string; accessToken: string; deviceToken: string }> {
+  /**
+   * Where the HTTPS relay for this device is and the credentials to open it.
+   * relayBase is the gateway's own relay when it has one; otherwise the API's.
+   */
+  async relayAccess(deviceId: string, relayBase?: string): Promise<{ url: string; accessToken: string; deviceToken: string }> {
     const current = this.vault.tokens;
     if (current && current.expiresAt - Date.now() < 30_000) await this.refreshTokens();
     const tokens = this.vault.tokens;
     const device = this.vault.device;
     if (!tokens || !device) throw new ApiError('unauthorized', 'Sign in to continue.', 401);
     return {
-      url: `${this.baseUrl}/vpn/relay/${encodeURIComponent(deviceId)}`,
+      url: relayBase
+        ? `${relayBase.replace(/\/+$/, '')}/${encodeURIComponent(deviceId)}`
+        : `${this.baseUrl}/vpn/relay/${encodeURIComponent(deviceId)}`,
       accessToken: tokens.accessToken,
       deviceToken: device.token,
     };

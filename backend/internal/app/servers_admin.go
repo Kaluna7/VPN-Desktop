@@ -36,6 +36,7 @@ func (s *Service) RegisterServer(ctx context.Context, adminID string, in ServerI
 		EgressIP:    egress,
 		AgentURL:    in.AgentURL,
 		AgentCertFP: in.AgentCertFP,
+		RelayURL:    in.RelayURL,
 		MaxPeers:    in.MaxPeers,
 		Status:      model.ServerOffline,
 		StatusField: "active",

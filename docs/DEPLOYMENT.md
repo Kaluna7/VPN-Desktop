@@ -393,3 +393,27 @@ cd /path/to/repo/desktop && npm ci && npm run build   # Node 22: Vite loads
   `DEVICE_STALE_AFTER` (default 30 days) from the gateways.
 - Rate limits are in-process (per IP). Run one API instance, or replace
   `internal/ratelimit` with a Redis backed limiter before scaling out.
+
+## A gateway on a shared host, with its own HTTPS relay (Malaysia, my-1)
+
+`install-gateway.sh` rewrites the whole nftables ruleset, which would wipe the
+rules of Docker and other services on a shared host. The Malaysia gateway
+(`187.127.97.94`, Kuala Lumpur) is therefore set up by hand and touches only
+what is its own:
+
+| Piece | Where |
+|---|---|
+| WireGuard `wgmy`, `10.82.0.1/24`, UDP 51820 | `/etc/wireguard/wgmy.conf`, `wg-quick@wgmy` |
+| Resolver for clients only, on `10.82.0.1` (DNS over TLS) | `/etc/unbound/unbound.conf.d/aegis-vpn.conf`; `unbound-resolvconf` masked so the host resolver is untouched |
+| NAT and IPv6 drop for `10.82.0.0/24` | table `inet aegis` in `/etc/aegis/aegis.nft` (no `flush ruleset`) |
+| Accept rules in the host chains `VPS-IN` and `DOCKER-USER` (clients reach the internet, never Docker networks; agent port only from the control plane) | `/usr/local/sbin/aegis-host-net`, `aegis-host-net.service` |
+| Agent, certificate signed by the existing gateway CA on the control plane host | `/etc/aegis-agent/`, `aegis-agent.service` |
+| HTTPS relay next to the gateway | `aegis-relay.service` on `127.0.0.1:8790`, Caddy site `aegis-relay.187.127.97.94.sslip.io` |
+
+`aegis-relay` (`backend/cmd/aegis-relay`) accepts a relay only after the API
+confirms, with the client's own tokens (`GET /api/v1/vpn/config/{device_id}`),
+that the device has a live session on this gateway; then it forwards to the
+local WireGuard port. The server row carries
+`relay_url = https://aegis-relay.187.127.97.94.sslip.io/relay` (migration
+`002_relay_url.sql`), so a client on a network that drops WireGuard data goes
+there in one hop instead of through the control plane.

@@ -98,6 +98,17 @@ function relayPort(url: string): number {
   return Number(new URL(url).port) || 443;
 }
 
+/** The gateway's own relay, when the API names a valid https one. */
+function gatewayRelay(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && url.hostname ? url.toString().replace(/\/+$/, '') : null;
+  } catch {
+    return null;
+  }
+}
+
 export class TunnelController {
   private snapshot: TunnelSnapshot = { ...EMPTY_TUNNEL };
   private session: Session | null = null;
@@ -111,9 +122,9 @@ export class TunnelController {
   /** Exposed for tests; see DIRECT_DATA_TIMEOUT_MS. */
   directDataTimeoutMs = DIRECT_DATA_TIMEOUT_MS;
   private helperRelays = false;
-  // Set once the relay was what worked, so this run does not wait for the
-  // direct tunnel to fail again on every connect.
-  private preferRelay = false;
+  // The relay that worked last in this run, so a connect through the same one
+  // does not wait for the direct tunnel to fail again first.
+  private preferRelay: string | null = null;
 
   constructor(
     private readonly api: ApiClient,
@@ -312,14 +323,18 @@ export class TunnelController {
 
     // Resolved up front: later the kill switch or the tunnel owns DNS.
     // The relay only reaches our own gateways, never an imported endpoint.
-    const relayIp = this.helperRelays && !imported ? await resolveHost(this.api.baseUrl) : null;
+    // A gateway with a relay of its own is reached through it in one hop;
+    // otherwise the API relays.
+    const relayBase = gatewayRelay(envelope.server.relay_url);
+    const relayHost = relayBase ?? this.api.baseUrl;
+    const relayIp = this.helperRelays && !imported ? await resolveHost(relayHost) : null;
     const arm = async (relayed: boolean): Promise<boolean> => {
       try {
         await this.helper.armKillSwitch({
           endpoint_ip: relayed && relayIp ? relayIp : endpointIp,
           endpoint_port: port,
           tunnel_name: TUNNEL_NAME,
-          relay_port: relayed ? relayPort(this.api.baseUrl) : undefined,
+          relay_port: relayed ? relayPort(relayHost) : undefined,
         });
         this.update({ killSwitchArmed: true });
         return true;
@@ -330,7 +345,7 @@ export class TunnelController {
         return false;
       }
     };
-    let relayed = relayIp !== null && this.preferRelay;
+    let relayed = relayIp !== null && this.preferRelay === relayHost;
     if (this.vault.settings.killSwitch) {
       if (!(await arm(relayed))) return;
     } else if (this.snapshot.killSwitchArmed) {
@@ -363,7 +378,7 @@ export class TunnelController {
           await this.disarmKillSwitch();
         }
         try {
-          const access = await this.api.relayAccess((this.vault.device ?? (device as StoredDevice)).id);
+          const access = await this.api.relayAccess((this.vault.device ?? (device as StoredDevice)).id, relayBase ?? undefined);
           relay = { url: access.url, ip: relayIp, access_token: access.accessToken, device_token: access.deviceToken };
         } catch (error) {
           await this.abortAttempt(keepArmedOnFailure, 'the HTTPS relay could not be opened');
@@ -399,7 +414,7 @@ export class TunnelController {
       try {
         await this.helper.installTunnel(TUNNEL_NAME, configText, relay);
       } catch (error) {
-        this.preferRelay = false;
+        this.preferRelay = null;
         await this.abortAttempt(keepArmedOnFailure, `the helper could not start the tunnel: ${describe(error, 'unknown error')}`);
         this.fail(codeFor(error), describe(error, 'The WireGuard tunnel could not be started.'));
         return;
@@ -413,7 +428,7 @@ export class TunnelController {
         continue;
       }
       if (!handshake) {
-        this.preferRelay = false;
+        this.preferRelay = null;
         await this.abortAttempt(keepArmedOnFailure, `no handshake with ${endpointIp} within ${HANDSHAKE_TIMEOUT_MS / 1000}s`);
         this.fail('handshake_timeout', imported ? `The VPN server did not answer. ${WIREGUARD_BLOCKED}` : 'The tunnel did not complete a handshake with the server. Nothing is being sent in the clear.');
         return;
@@ -464,7 +479,7 @@ export class TunnelController {
       );
       if (blocked || (canRelay && attempts.length === 0)) useRelayNext();
     }
-    if (!imported) this.preferRelay = relayed && egress !== null;
+    if (!imported) this.preferRelay = relayed && egress !== null ? relayHost : null;
 
     if (!egress || !handshake) {
       await this.abortAttempt(keepArmedOnFailure, 'every MTU tried, the exit address was never verified');

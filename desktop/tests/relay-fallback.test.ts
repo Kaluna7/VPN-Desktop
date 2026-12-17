@@ -5,7 +5,7 @@ vi.mock('../electron/net/probe', () => ({
   fetchEgressIp: (...args: unknown[]) => fetchEgressIp(...args),
   resolvesPublicName: vi.fn(async () => true),
   pingHost: vi.fn(async () => 20),
-  resolveHost: vi.fn(async () => '203.0.113.9'),
+  resolveHost: vi.fn(async (url: string) => (url.includes('relay.my.example') ? '203.0.113.50' : '203.0.113.9')),
 }));
 
 import type { Vault } from '../electron/security/vault';
@@ -16,7 +16,7 @@ import { generateKeypair } from '../electron/wg/keys';
 const key = generateKeypair();
 const OK = { ip: '203.0.113.7', url: 'https://api.ipify.org' };
 
-function setup(options: { relay?: boolean; rx?: number[] } = {}) {
+function setup(options: { relay?: boolean; rx?: number[]; gatewayRelay?: string } = {}) {
   const log: string[] = [];
   const relays: (RelayTarget | undefined)[] = [];
   const rx = options.rx ?? [92];
@@ -38,7 +38,7 @@ function setup(options: { relay?: boolean; rx?: number[] } = {}) {
     baseUrl: 'https://vpn.example.com/api/v1',
     vpnConnect: async () => ({
       session_id: 's',
-      server: { name: 'SG' },
+      server: { name: 'SG', relay_url: options.gatewayRelay },
       egress_ip: '',
       convergence_urls: [],
       config: {
@@ -53,7 +53,11 @@ function setup(options: { relay?: boolean; rx?: number[] } = {}) {
       },
     }),
     vpnDisconnect: async () => undefined,
-    relayAccess: async () => ({ url: 'https://vpn.example.com/api/v1/vpn/relay/d', accessToken: 'a', deviceToken: 't' }),
+    relayAccess: async (id: string, base?: string) => ({
+      url: base ? `${base}/${id}` : 'https://vpn.example.com/api/v1/vpn/relay/d',
+      accessToken: 'a',
+      deviceToken: 't',
+    }),
   };
   const vault = {
     imports: [],
@@ -91,6 +95,15 @@ describe('HTTPS relay fallback', () => {
     t.log.length = 0;
     await t.controller.connect('sg');
     expect(t.log.filter((line) => line.startsWith('install'))).toEqual(['install relay 1280']);
+  });
+
+  it("uses the gateway's own relay when the API names one", async () => {
+    fetchEgressIp.mockResolvedValueOnce(null).mockResolvedValue(OK);
+    const t = setup({ gatewayRelay: 'https://relay.my.example/relay' });
+    const state = await t.controller.connect('my');
+    expect(state.status).toBe('connected');
+    expect(t.log).toContain('arm 203.0.113.50 443');
+    expect(t.relays[1]).toMatchObject({ url: 'https://relay.my.example/relay/d', ip: '203.0.113.50' });
   });
 
   it('keeps trying smaller MTUs first when replies do arrive', async () => {

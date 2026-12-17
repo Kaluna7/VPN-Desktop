@@ -54,6 +54,9 @@ type Server struct {
 	EgressIP      *string
 	AgentURL      string
 	AgentCertFP   string
+	// RelayURL is the HTTPS relay next to this gateway, empty when the
+	// control plane relays for it.
+	RelayURL      string
 	MaxPeers      int
 	LoadPercent   int
 	Status        string

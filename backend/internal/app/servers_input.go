@@ -25,6 +25,7 @@ type ServerInput struct {
 	EgressIP    string   `json:"egress_ip"`
 	AgentURL    string   `json:"agent_url"`
 	AgentCertFP string   `json:"agent_cert_fp"`
+	RelayURL    string   `json:"relay_url"` // optional HTTPS relay next to the gateway
 	MaxPeers    int      `json:"max_peers"`
 }
 
@@ -119,6 +120,15 @@ func (in *ServerInput) normalizeAndValidate() error {
 		return invalid("agent_cert_fp", "agent_cert_fp must be the 64-character sha256 fingerprint")
 	}
 	in.AgentCertFP = fp
+	if raw := strings.TrimSpace(in.RelayURL); raw != "" {
+		ru, rerr := url.Parse(raw)
+		if rerr != nil || ru.Scheme != "https" || ru.Hostname() == "" || ru.RawQuery != "" || ru.Fragment != "" {
+			return invalid("relay_url", "relay_url must be an https URL")
+		}
+		in.RelayURL = strings.TrimRight(ru.String(), "/")
+	} else {
+		in.RelayURL = ""
+	}
 	if in.MaxPeers == 0 {
 		in.MaxPeers = 250
 	}
