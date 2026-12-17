@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { isValidKey } from './keys';
 import { isValidIPv4 } from '../net/probe';
@@ -17,6 +18,8 @@ export interface ImportedConfig {
   endpointHost: string;
   endpointPort: number;
   keepalive: number;
+  /** Came with the account: synced from the server and removed on sign-out. */
+  account?: boolean;
 }
 
 const DEFAULT_MTU = 1420;
@@ -47,6 +50,20 @@ function findCountry(text: string, fileName: string): string {
     ...[...fileName.matchAll(/(?:^|[-_ ])([A-Z]{2})(?=[-_ #\d.]|$)/g)].map((m) => m[1]),
   ];
   return candidates.find((code) => countryName(code)) ?? '';
+}
+
+/** The same config gets the same id on every sync, so a selection survives. */
+export function configId(privateKey: string): string {
+  const h = createHash('sha256').update(`aegis-config:${privateKey}`).digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+/** Keeps names apart when several configs exit in the same country. */
+export function uniqueName(name: string, taken: string[]): string {
+  if (!taken.includes(name)) return name;
+  let n = 2;
+  while (taken.includes(`${name} ${n}`)) n += 1;
+  return `${name} ${n}`;
 }
 
 /**

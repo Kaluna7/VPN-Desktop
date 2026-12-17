@@ -92,9 +92,11 @@ function setup(endpoint?: string, rx: number[] = [92]) {
     vpnConnect: vi.fn(),
     vpnDisconnect: vi.fn(),
     relayAccess: vi.fn(),
-    listServers: vi.fn(async () => {
+    listServers: vi.fn(async (): Promise<unknown[]> => {
       throw new Error('offline');
     }),
+    personalConfigs: vi.fn(async () => [] as { name: string; text: string }[]),
+    deleteDevice: vi.fn(),
   };
   const helper = {
     ping: async () => ({ version: 4, armed: false, relay: true }),
@@ -119,6 +121,8 @@ function setup(endpoint?: string, rx: number[] = [92]) {
       this.imports = next;
     },
     keyStorageAvailable: () => true,
+    clearSession: () => undefined,
+    setDevice: () => undefined,
   };
   const controller = new TunnelController(api as never, vault as unknown as Vault, helper as never, () => undefined);
   const picked = { name: 'laptop.conf', text: proton('', endpoint) };
@@ -168,9 +172,41 @@ describe('connecting with an imported config', () => {
     expect(again?.id).toBe(first?.id);
     const list = await t.session.servers();
     expect(list).toHaveLength(1);
-    expect(list[0]).toMatchObject({ name: 'Singapore (direct)', imported: true });
+    expect(list[0]).toMatchObject({ name: 'Singapore (direct)', imported: true, removable: true });
     expect(JSON.stringify(list)).not.toContain(mine.privateKey);
     await t.session.removeImported(first!.id);
     expect(t.vault.imports).toEqual([]);
+  });
+
+  it('offers the configs of the account after sign-in and drops them on sign-out', async () => {
+    const t = setup();
+    const second = generateKeypair();
+    t.api.listServers.mockResolvedValue([]);
+    t.api.personalConfigs.mockResolvedValue([
+      { name: 'wg-SG-FREE-27.conf', text: proton() },
+      { name: 'broken.conf', text: 'nonsense' },
+      { name: 'wg-SG-FREE-3.conf', text: proton('', undefined, second.privateKey) },
+    ]);
+    const list = await t.session.servers();
+    expect(list.map((s) => s.name)).toEqual(['Singapore (direct)', 'Singapore (direct) 2']);
+    expect(list.every((s) => s.imported && !s.removable)).toBe(true);
+    const again = await t.session.servers();
+    expect(again.map((s) => s.id)).toEqual(list.map((s) => s.id));
+    t.api.personalConfigs.mockRejectedValue(new Error('404'));
+    expect(await t.session.servers()).toHaveLength(2);
+    await t.session.logout();
+    expect(t.vault.imports).toEqual([]);
+  });
+
+  it('falls back to our gateway in the same country when WireGuard is blocked', async () => {
+    const t = setup();
+    const gateway = { id: 'sg-gateway', country_code: 'SG', status: 'online', capacity: {} };
+    t.api.listServers.mockResolvedValue([{ ...gateway, id: 'us', country_code: 'US' }, gateway]);
+    t.api.personalConfigs.mockResolvedValue([{ name: 'a.conf', text: proton() }]);
+    const [direct] = await t.session.servers();
+    const connect = vi.spyOn(t.controller, 'connect');
+    fetchEgressIp.mockResolvedValue(null);
+    await t.session.connect(direct.id);
+    expect(connect.mock.calls.map(([id]) => id)).toEqual([direct.id, 'sg-gateway']);
   });
 });

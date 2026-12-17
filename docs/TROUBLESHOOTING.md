@@ -217,6 +217,10 @@ from Proton) as a location of its own. The computer then connects straight to
 that server, without an Aegis gateway. The config is stored encrypted on that
 computer only.
 
+- A config can also be stored on the server for one account: put the file in
+  `PERSONAL_CONFIG_DIR/<user id>/` (mode 600). It then appears after sign-in, and
+  it must never be committed: this repository is public.
 - Use one config per computer: two devices with the same key disconnect each other.
-- There is no HTTPS fallback, because the relay only reaches our own gateways.
-  `wireguard_blocked` or `handshake_timeout` means the network drops WireGuard.
+- There is no HTTPS fallback of its own. When the network drops WireGuard the app
+  switches to our gateway in the same country, if there is one; otherwise
+  `wireguard_blocked` or `handshake_timeout` is shown.

@@ -57,6 +57,8 @@ export interface ServerInfo {
   clientPingMs: number | null;
   /** A config imported on this computer: connects without an Aegis gateway. */
   imported: boolean;
+  /** False for a config that came with the account. */
+  removable: boolean;
 }
 
 export interface UserInfo {

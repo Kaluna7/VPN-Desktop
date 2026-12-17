@@ -205,6 +205,12 @@ export class ApiClient {
     return json.servers ?? [];
   }
 
+  /** WireGuard configs the operator stored for this account. */
+  async personalConfigs(): Promise<{ name: string; text: string }[]> {
+    const json = (await this.authed('GET', '/configs')) as { configs?: { name: string; text: string }[] };
+    return json.configs ?? [];
+  }
+
   async listDevices(): Promise<{ id: string }[]> {
     const json = (await this.authed('GET', '/devices')) as { devices?: { id: string }[] };
     return json.devices ?? [];

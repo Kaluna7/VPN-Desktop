@@ -74,6 +74,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/servers", s.rl("servers", s.authed(s.handleListServers)))
 	m.HandleFunc("GET /api/v1/servers/{id}/health", s.rl("servers", s.authed(s.handleServerHealth)))
 
+	m.HandleFunc("GET /api/v1/configs", s.rl("servers", s.authed(s.handlePersonalConfigs)))
+
 	m.HandleFunc("POST /api/v1/devices", s.rl("devices", s.authed(s.handleCreateDevice)))
 	m.HandleFunc("GET /api/v1/devices", s.rl("devices", s.authed(s.handleListDevices)))
 	m.HandleFunc("DELETE /api/v1/devices/{id}", s.rl("devices", s.authed(s.handleDeleteDevice)))

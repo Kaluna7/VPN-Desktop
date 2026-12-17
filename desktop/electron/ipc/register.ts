@@ -1,5 +1,4 @@
 import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
-import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { DEFAULT_SETTINGS, type ServerInfo, type SessionInfo, type Settings, type TunnelSnapshot, type UserInfo } from '../../shared/types';
 import { apiPlatform } from '../../shared/platform';
@@ -8,7 +7,7 @@ import type { ApiClient, ServerRow } from '../api/client';
 import type { Vault } from '../security/vault';
 import type { TunnelController } from '../tunnel/controller';
 import { generateKeypair } from '../wg/keys';
-import { parseImportedConfig, type ImportedConfig } from '../wg/import';
+import { configId, parseImportedConfig, uniqueName, type ImportedConfig } from '../wg/import';
 import { pingHost, resolveHostname } from '../net/probe';
 import { loginSchema, registerSchema, serverIdSchema, settingsPatchSchema } from './schemas';
 
@@ -36,6 +35,7 @@ function toServerInfo(row: ServerRow, ping: number | null): ServerInfo {
     lastHealthAt: row.last_health_at,
     clientPingMs: ping,
     imported: false,
+    removable: false,
   };
 }
 
@@ -53,6 +53,7 @@ function importedInfo(config: ImportedConfig, ping: number | null): ServerInfo {
     lastHealthAt: null,
     clientPingMs: ping,
     imported: true,
+    removable: !config.account,
   };
 }
 
@@ -155,6 +156,7 @@ export class SessionManager {
         // Even if the server cannot be told, local credentials are removed.
       }
     }
+    this.ctx.vault.setImports(this.ctx.vault.imports.filter((c) => !c.account));
     this.ctx.vault.clearSession();
     this.ctx.vault.setDevice(undefined);
     this.user = null;
@@ -197,7 +199,35 @@ export class SessionManager {
 
   async refreshServers(): Promise<ServerInfo[]> {
     this.serverRows = await this.ctx.api.listServers();
+    await this.syncAccountConfigs();
     return this.publish();
+  }
+
+  /** Loads the configs stored for this account; files imported here stay. */
+  private async syncAccountConfigs(): Promise<void> {
+    let files: { name: string; text: string }[];
+    try {
+      files = await this.ctx.api.personalConfigs();
+    } catch {
+      return; // An older API or an outage: keep what is already here.
+    }
+    const own = this.ctx.vault.imports.filter((c) => !c.account);
+    const next = [...own];
+    for (const file of files) {
+      try {
+        const config = parseImportedConfig(file.text, file.name, '');
+        if (next.some((c) => c.privateKey === config.privateKey)) continue;
+        next.push({
+          ...config,
+          id: configId(config.privateKey),
+          name: uniqueName(config.name, next.map((c) => c.name)),
+          account: true,
+        });
+      } catch {
+        // One unreadable file must not hide the others.
+      }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(this.ctx.vault.imports)) this.ctx.vault.setImports(next);
   }
 
   /** Every location on offer: the configs imported here, then the gateways. */
@@ -218,15 +248,10 @@ export class SessionManager {
     if (!this.ctx.vault.keyStorageAvailable()) {
       throw new Error('This computer cannot store the key securely, so the config was not imported.');
     }
-    const parsed = parseImportedConfig(picked.text, picked.name, randomUUID());
+    const parsed = parseImportedConfig(picked.text, picked.name, '');
+    parsed.id = configId(parsed.privateKey);
     const others = this.ctx.vault.imports.filter((c) => c.privateKey !== parsed.privateKey);
-    if (others.some((c) => c.name === parsed.name)) {
-      let n = 2;
-      while (others.some((c) => c.name === `${parsed.name} ${n}`)) n += 1;
-      parsed.name = `${parsed.name} ${n}`;
-    }
-    const replaced = this.ctx.vault.imports.find((c) => c.privateKey === parsed.privateKey);
-    if (replaced) parsed.id = replaced.id;
+    parsed.name = uniqueName(parsed.name, others.map((c) => c.name));
     this.ctx.vault.setImports([...others, parsed]);
     this.publish();
     void this.measurePing(parsed.id);
@@ -282,8 +307,17 @@ export class SessionManager {
     return next;
   }
 
-  connect(serverId: string): Promise<TunnelSnapshot> {
-    return this.ctx.controller.connect(serverId);
+  /**
+   * Connects to the chosen location. Where the network drops WireGuard, our own
+   * gateway in the same country still works, because it can go over HTTPS.
+   */
+  async connect(serverId: string): Promise<TunnelSnapshot> {
+    const state = await this.ctx.controller.connect(serverId);
+    const config = this.ctx.vault.imports.find((c) => c.id === serverId);
+    const blocked = state.error?.code === 'wireguard_blocked' || state.error?.code === 'handshake_timeout';
+    if (!config || !blocked) return state;
+    const gateway = this.serverRows.find((row) => row.country_code === config.countryCode && row.status === 'online');
+    return gateway ? this.ctx.controller.connect(gateway.id) : state;
   }
 
   disconnect(): Promise<TunnelSnapshot> {

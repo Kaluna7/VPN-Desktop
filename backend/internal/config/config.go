@@ -24,6 +24,8 @@ type Config struct {
 	GatewayTimeout    time.Duration
 	HealthInterval    time.Duration
 	DeviceStaleAfter  time.Duration
+	// PersonalConfigDir holds <user id>/*.conf; empty turns the feature off.
+	PersonalConfigDir string
 }
 
 func Load() (Config, error) {
@@ -35,6 +37,7 @@ func Load() (Config, error) {
 		GatewayCertFile:   strings.TrimSpace(os.Getenv("GATEWAY_CLIENT_CERT_FILE")),
 		GatewayKeyFile:    strings.TrimSpace(os.Getenv("GATEWAY_CLIENT_KEY_FILE")),
 		GatewayHMACSecret: strings.TrimSpace(os.Getenv("GATEWAY_HMAC_SECRET")),
+		PersonalConfigDir: strings.TrimSpace(os.Getenv("PERSONAL_CONFIG_DIR")),
 	}
 
 	key := os.Getenv("JWT_SIGNING_KEY")

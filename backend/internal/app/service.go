@@ -19,6 +19,8 @@ type Service struct {
 	now        func() time.Time
 	refreshTTL time.Duration
 	staleAfter time.Duration
+	// PersonalDir is where configs stored for single users live; empty for none.
+	PersonalDir string
 }
 
 func NewService(st *store.Store, tokens *auth.TokenIssuer, gw gateway.Transport, refreshTTL, staleAfter time.Duration) *Service {

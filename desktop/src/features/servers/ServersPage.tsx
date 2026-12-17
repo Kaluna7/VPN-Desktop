@@ -80,7 +80,7 @@ export function ServersPage() {
                 className={clsx(
                   'panel-tile flex h-[64px] w-full items-center gap-3.5 px-4 text-left transition-all duration-200 ease-[var(--ease-out)]',
                   'hover:border-line active:scale-[0.99] disabled:cursor-default',
-                  server.imported && 'pr-14',
+                  server.removable && 'pr-14',
                   connected
                     ? 'border-signal/45 bg-signal/8'
                     : unavailable
@@ -106,7 +106,7 @@ export function ServersPage() {
                   </span>
                 )}
               </button>
-              {server.imported ? (
+              {server.removable ? (
                 <button
                   type="button"
                   onClick={() => {

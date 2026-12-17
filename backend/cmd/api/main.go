@@ -56,6 +56,7 @@ func run() error {
 	}
 	tokens := auth.NewTokenIssuer(cfg.JWTSigningKey, cfg.AccessTTL)
 	svc := app.NewService(st, tokens, transport, cfg.RefreshTTL, cfg.DeviceStaleAfter)
+	svc.PersonalDir = cfg.PersonalConfigDir
 
 	go background(ctx, cfg.HealthInterval, func(c context.Context) { svc.PollAllHealth(c) })
 	go background(ctx, time.Hour, func(c context.Context) {
