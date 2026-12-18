@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -341,4 +342,92 @@ func ParseRoute(out string) Route {
 		}
 	}
 	return r
+}
+
+// NetService is one entry of networksetup -listnetworkserviceorder.
+type NetService struct {
+	Name    string
+	Port    string // the hardware port, e.g. "Wi-Fi" or "Ethernet"
+	Device  string // e.g. "en0"; empty for services such as other VPNs
+	Enabled bool
+}
+
+// ParseServiceOrder reads networksetup -listnetworkserviceorder, which prints
+// each service as "(1) Wi-Fi" ("(*) Name" when disabled) followed by
+// "(Hardware Port: Wi-Fi, Device: en0)".
+func ParseServiceOrder(out string) []NetService {
+	var services []NetService
+	var cur *NetService
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "(") {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "(Hardware Port:"); ok {
+			if cur == nil {
+				continue
+			}
+			rest = strings.TrimSuffix(rest, ")")
+			if i := strings.LastIndex(rest, ", Device:"); i >= 0 {
+				cur.Port = strings.TrimSpace(rest[:i])
+				cur.Device = strings.TrimSpace(rest[i+len(", Device:"):])
+			} else {
+				cur.Port = strings.TrimSpace(rest)
+			}
+			services = append(services, *cur)
+			cur = nil
+			continue
+		}
+		end := strings.Index(line, ") ")
+		if end < 0 {
+			continue
+		}
+		tag, name := line[1:end], strings.TrimSpace(line[end+2:])
+		if name == "" {
+			continue
+		}
+		if tag != "*" {
+			if _, err := strconv.Atoi(tag); err != nil {
+				continue
+			}
+		}
+		cur = &NetService{Name: name, Enabled: tag != "*"}
+	}
+	return services
+}
+
+// HardwareServices are the enabled services backed by a network device, in
+// service order. Services without a device, such as other VPN apps, have no
+// DNS of the machine's own to change, and networksetup can hang on them.
+func HardwareServices(services []NetService) []string {
+	var names []string
+	for _, s := range services {
+		if s.Enabled && s.Device != "" {
+			names = append(names, s.Name)
+		}
+	}
+	return names
+}
+
+// RestoreOrder sorts services so the ones the machine reaches the internet
+// through (Wi-Fi, Ethernet) are put back first; the rest follow by name.
+func RestoreOrder(names []string) []string {
+	rank := func(name string) int {
+		lower := strings.ToLower(name)
+		switch {
+		case strings.Contains(lower, "wi-fi"), strings.Contains(lower, "wifi"), strings.Contains(lower, "airport"):
+			return 0
+		case strings.Contains(lower, "ethernet"), strings.Contains(lower, "lan"):
+			return 1
+		}
+		return 2
+	}
+	out := append([]string(nil), names...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if ri, rj := rank(out[i]), rank(out[j]); ri != rj {
+			return ri < rj
+		}
+		return out[i] < out[j]
+	})
+	return out
 }

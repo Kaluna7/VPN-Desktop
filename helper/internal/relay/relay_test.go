@@ -79,3 +79,17 @@ func TestClientReportsARefusal(t *testing.T) {
 		t.Fatal("a refused relay must be an error")
 	}
 }
+
+func TestClosedReportsTheEnd(t *testing.T) {
+	client, err := Open(context.Background(), relayServer(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.Closed() {
+		t.Fatal("a new relay must not report closed")
+	}
+	client.Close()
+	if !client.Closed() {
+		t.Fatal("a closed relay must report closed")
+	}
+}

@@ -220,3 +220,48 @@ func TestSavedDNSNeverKeepsATunnelResolver(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestParseServiceOrderKeepsHardwareServicesOnly(t *testing.T) {
+	out := strings.Join([]string{
+		"An asterisk (*) denotes that a network service is disabled.",
+		"(1) Wi-Fi",
+		"(Hardware Port: Wi-Fi, Device: en0)",
+		"",
+		"(2) Turbo VPN",
+		"(Hardware Port: com.turbovpn, Device: )",
+		"",
+		"(3) USB 10/100/1000 LAN",
+		"(Hardware Port: USB 10/100/1000 LAN, Device: en7)",
+		"",
+		"(*) Thunderbolt Bridge",
+		"(Hardware Port: Thunderbolt Bridge, Device: bridge0)",
+		"",
+		"(4) AdGuard VPN",
+		"(Hardware Port: AdGuard VPN, Device: )",
+		"",
+	}, "\n")
+	services := ParseServiceOrder(out)
+	if len(services) != 5 {
+		t.Fatalf("want 5 services, got %+v", services)
+	}
+	if services[0] != (NetService{Name: "Wi-Fi", Port: "Wi-Fi", Device: "en0", Enabled: true}) {
+		t.Fatalf("unexpected first service: %+v", services[0])
+	}
+	if services[3].Enabled {
+		t.Fatalf("Thunderbolt Bridge is disabled: %+v", services[3])
+	}
+	got := strings.Join(HardwareServices(services), "|")
+	if got != "Wi-Fi|USB 10/100/1000 LAN" {
+		t.Fatalf("hardware services: %q", got)
+	}
+	if len(ParseServiceOrder("garbage\n")) != 0 {
+		t.Fatal("nothing to parse must give no services")
+	}
+}
+
+func TestRestoreOrderPutsWiFiAndEthernetFirst(t *testing.T) {
+	got := strings.Join(RestoreOrder([]string{"Thunderbolt Bridge", "AdGuard VPN", "Ethernet", "Wi-Fi"}), "|")
+	if got != "Wi-Fi|Ethernet|AdGuard VPN|Thunderbolt Bridge" {
+		t.Fatalf("order: %q", got)
+	}
+}

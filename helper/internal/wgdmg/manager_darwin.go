@@ -29,6 +29,11 @@ const (
 	startTimeout = 8 * time.Second
 	pollEvery    = 100 * time.Millisecond
 	stopTimeout  = 4 * time.Second
+	// netCallTimeout bounds each networksetup call on its own: one service that
+	// hangs (a bridge, another VPN) must not use up the time of the others and
+	// leave Wi-Fi pointing at a resolver that is gone.
+	netCallTimeout = 8 * time.Second
+	flushTimeout   = 3 * time.Second
 )
 
 // Manager runs client tunnels with wireguard-go, one process per tunnel. The
@@ -56,9 +61,9 @@ func NewManager(dir, binDir string, r wireguard.Runner) *Manager {
 }
 
 type tunnelState struct {
-	PID    int               `json:"pid"`
-	Iface  string            `json:"iface"`
-	Routes []string          `json:"routes,omitempty"`
+	PID    int      `json:"pid"`
+	Iface  string   `json:"iface"`
+	Routes []string `json:"routes,omitempty"`
 	// Endpoint is the resolved gateway address whose host route must be
 	// removed again on teardown; it survives the utun interface going away.
 	Endpoint string            `json:"endpoint,omitempty"`
@@ -396,7 +401,7 @@ func (m *Manager) pinEndpoint(ctx context.Context, iface, endpoint string, st *t
 // remembers the previous values, exactly like wg-quick does, so Remove can put
 // the machine back the way it was.
 func (m *Manager) setDNS(ctx context.Context, servers []string, st *tunnelState) error {
-	services, err := m.services(ctx)
+	services, err := m.services()
 	if err != nil {
 		return err
 	}
@@ -413,13 +418,13 @@ func (m *Manager) setDNS(ctx context.Context, servers []string, st *tunnelState)
 	for _, service := range services {
 		if saved, ok := orig.DNS[service]; ok {
 			st.DNS[service] = saved
-		} else if before := m.dnsValue(ctx, "networksetup", "-getdnsservers", service); before != "" {
+		} else if before := m.dnsValue("-getdnsservers", service); before != "" {
 			st.DNS[service] = SavedDNS(before, servers)
 			orig.DNS[service] = st.DNS[service]
 		}
 		if saved, ok := orig.Search[service]; ok {
 			st.Search[service] = saved
-		} else if search := m.dnsValue(ctx, "networksetup", "-getsearchdomains", service); search != "" {
+		} else if search := m.dnsValue("-getsearchdomains", service); search != "" {
 			st.Search[service] = search
 			orig.Search[service] = search
 		}
@@ -431,19 +436,29 @@ func (m *Manager) setDNS(ctx context.Context, servers []string, st *tunnelState)
 		}
 	}
 	for _, service := range services {
-		args := append([]string{"-setdnsservers", service}, servers...)
-		if err := m.run(ctx, "networksetup", args...); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := m.run(ctx, "networksetup", "-setsearchdomains", service, "Empty"); err != nil {
+		args := append([]string{"-setdnsservers", service}, servers...)
+		if _, err := m.netsetup(args...); err != nil {
+			return err
+		}
+		if _, err := m.netsetup("-setsearchdomains", service, "Empty"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *Manager) dnsValue(ctx context.Context, exe string, args ...string) string {
-	out, err := m.Runner.Run(ctx, exe, args...)
+// netsetup runs one networksetup call with its own deadline.
+func (m *Manager) netsetup(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), netCallTimeout)
+	defer cancel()
+	return m.Runner.Run(ctx, "networksetup", args...)
+}
+
+func (m *Manager) dnsValue(args ...string) string {
+	out, err := m.netsetup(args...)
 	if err != nil {
 		return ""
 	}
@@ -454,10 +469,17 @@ func (m *Manager) dnsValue(ctx context.Context, exe string, args ...string) stri
 	return strings.TrimSpace(out)
 }
 
-// services lists the enabled network services; the first line of
-// networksetup -listallnetworkservices is a legend, not a service.
-func (m *Manager) services(ctx context.Context) ([]string, error) {
-	out, err := m.Runner.Run(ctx, "networksetup", "-listallnetworkservices")
+// services lists the enabled network services backed by a hardware device
+// (Wi-Fi, Ethernet, ...). Services of other VPN apps have no device; their DNS
+// is not ours to change, and networksetup can hang on them. The plain list is
+// used only when the service order cannot be read.
+func (m *Manager) services() ([]string, error) {
+	if out, err := m.netsetup("-listnetworkserviceorder"); err == nil {
+		if services := HardwareServices(ParseServiceOrder(out)); len(services) > 0 {
+			return services, nil
+		}
+	}
+	out, err := m.netsetup("-listallnetworkservices")
 	if err != nil {
 		return nil, err
 	}
@@ -495,9 +517,7 @@ func (m *Manager) Remove(ctx context.Context, name string) error {
 		// A tunnel that died before its state was saved can still have
 		// changed DNS; the saved original puts it back.
 		if orig, have := m.readOriginal(); have {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			m.restoreDNS(ctx, orig.DNS, orig.Search)
+			m.restoreDNS(orig.DNS, orig.Search)
 			log.Printf("tunnel %s: DNS put back from the saved original", name)
 		}
 		return nil
@@ -540,30 +560,60 @@ func (m *Manager) restoreNetwork(st tunnelState) {
 			log.Printf("remove endpoint route: %v", err)
 		}
 	}
-	m.restoreDNS(ctx, st.DNS, st.Search)
+	m.restoreDNS(st.DNS, st.Search)
 }
 
 // restoreDNS puts DNS back and forgets the saved original only when every
 // service took its old value; otherwise the next start or teardown tries again.
-func (m *Manager) restoreDNS(ctx context.Context, dns, search map[string]string) {
+// Each call has its own deadline and Wi-Fi/Ethernet go first, so one service
+// that hangs cannot leave the machine without name resolution.
+func (m *Manager) restoreDNS(dns, search map[string]string) {
 	if orig, ok := m.readOriginal(); ok {
 		dns, search = orig.DNS, orig.Search
 	}
-	ok := true
-	for service, value := range dns {
-		if err := m.run(ctx, "networksetup", RestoreArgs("-setdnsservers", service, value)...); err != nil {
-			log.Printf("restore DNS of %q: %v", service, err)
-			ok = false
+	if len(dns) == 0 && len(search) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, set := range []map[string]string{dns, search} {
+		for service := range set {
+			if !seen[service] {
+				seen[service] = true
+				names = append(names, service)
+			}
 		}
 	}
-	for service, value := range search {
-		if err := m.run(ctx, "networksetup", RestoreArgs("-setsearchdomains", service, value)...); err != nil {
-			log.Printf("restore search domains of %q: %v", service, err)
-			ok = false
+	ok := true
+	for _, service := range RestoreOrder(names) {
+		if value, have := dns[service]; have {
+			if _, err := m.netsetup(RestoreArgs("-setdnsservers", service, value)...); err != nil {
+				log.Printf("restore DNS of %q: %v", service, err)
+				ok = false
+			}
+		}
+		if value, have := search[service]; have {
+			if _, err := m.netsetup(RestoreArgs("-setsearchdomains", service, value)...); err != nil {
+				log.Printf("restore search domains of %q: %v", service, err)
+				ok = false
+			}
 		}
 	}
 	if ok {
 		_ = os.Remove(m.originalPath())
+	}
+	m.flushDNSCache()
+}
+
+// flushDNSCache drops answers cached while the tunnel resolver was in use, so
+// names resolve through the restored DNS at once.
+func (m *Manager) flushDNSCache() {
+	for _, cmd := range [][]string{{"dscacheutil", "-flushcache"}, {"killall", "-HUP", "mDNSResponder"}} {
+		ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+		if _, err := m.Runner.Run(ctx, cmd[0], cmd[1:]...); err != nil {
+			log.Printf("flush DNS cache (%s): %v", cmd[0], err)
+		}
+		cancel()
 	}
 }
 
@@ -598,15 +648,21 @@ func (m *Manager) Status(ctx context.Context, name string) (wireguard.Status, er
 	if !ok || st.PID <= 0 || !alive(st.PID) {
 		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
 	}
-	reply, err := uapi(filepath.Join(nameDir, st.Iface+".sock"), "get=1\n\n")
-	if errors.Is(err, errIncomplete) {
-		// The daemon is alive but answered slowly or in part. Reporting that as
-		// "no peer" made the app tear down a working tunnel; it retries instead.
-		log.Printf("tunnel %s: status read incomplete, will retry: %v", name, err)
-		return wireguard.Status{}, err
-	}
-	if err != nil {
+	m.mu.Lock()
+	client := m.relays[name]
+	m.mu.Unlock()
+	if client != nil && client.Closed() {
+		// Nothing can pass any more: the app reconnects with a fresh relay.
+		log.Printf("tunnel %s: relay closed, reporting tunnel down", name)
 		return wireguard.Status{Present: false, Name: name, Peers: nil}, nil
+	}
+	reply, err := uapi(filepath.Join(nameDir, st.Iface+".sock"), "get=1\n\n")
+	if err != nil {
+		// The daemon is alive but its socket was slow or answered in part.
+		// Reporting that as "gone" made the app tear down a working tunnel;
+		// an error makes it ask again instead.
+		log.Printf("tunnel %s: status read failed, will retry: %v", name, err)
+		return wireguard.Status{}, err
 	}
 	parsed, err := ParseUAPI(name, reply)
 	if err != nil {

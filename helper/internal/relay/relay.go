@@ -27,6 +27,11 @@ const (
 	maxPacket    = 4096
 	dialTimeout  = 15 * time.Second
 	writeTimeout = 15 * time.Second
+	// readIdle ends a relay that has received nothing for this long. WireGuard
+	// re-handshakes about every two minutes, so a live tunnel always receives
+	// well within it; a stalled TCP connection would otherwise hang forever.
+	readIdle  = 180 * time.Second
+	keepAlive = 15 * time.Second
 )
 
 // Target is where to connect and as whom. IP is resolved by the caller before
@@ -85,7 +90,7 @@ func Open(ctx context.Context, t Target) (*Client, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
-	raw, err := (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(t.IP, port(u)))
+	raw, err := (&net.Dialer{KeepAlive: keepAlive}).DialContext(ctx, "tcp4", net.JoinHostPort(t.IP, port(u)))
 	if err != nil {
 		return nil, fmt.Errorf("connect to the relay: %w", err)
 	}
@@ -154,6 +159,10 @@ func (c *Client) run(direction string, pump func() error) {
 	c.Close()
 }
 
+// Closed reports whether the relay has ended, by Close or because one
+// direction failed. A tunnel whose relay is closed carries nothing.
+func (c *Client) Closed() bool { return c.closed.Load() }
+
 // Close stops the relay; calling it again does nothing.
 func (c *Client) Close() {
 	c.once.Do(func() {
@@ -186,6 +195,7 @@ func (c *Client) fromRelay(r io.Reader) error {
 	buf := make([]byte, maxPacket)
 	var head [2]byte
 	for {
+		_ = c.conn.SetReadDeadline(time.Now().Add(readIdle))
 		if _, err := io.ReadFull(r, head[:]); err != nil {
 			return err
 		}
